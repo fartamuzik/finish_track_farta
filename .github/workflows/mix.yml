@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: "*/15 * * * *"   # запасной таймер; быстро будит будильник в Cloudflare
   workflow_dispatch:
+  push:                      # после обновления кода бот сразу проверяет сообщения
+    branches: [main]
+    paths-ignore: ["state.json", "README.md"]
 
 concurrency:
   group: mix-bot
