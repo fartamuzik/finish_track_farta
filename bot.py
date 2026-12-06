@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -60,14 +61,25 @@ def log(msg):
 
 # ------------------------------------------------------------------ Bot API
 
-def tg(method, params=None, timeout=60):
+def tg(method, params=None, timeout=60, tries=5):
+    """Bot API call with retries: from GitHub's servers Telegram sometimes drops the connection."""
     data = json.dumps(params or {}).encode("utf-8")
-    req = urllib.request.Request(f"{API}/bot{TOKEN}/{method}", data=data,
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        res = json.loads(r.read().decode("utf-8"))
+    for attempt in range(tries):
+        req = urllib.request.Request(f"{API}/bot{TOKEN}/{method}", data=data,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                res = json.loads(r.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as e:  # ответ Telegram с ошибкой: 429/5xx — повторяем, остальное — нет
+            if e.code not in (409, 429, 500, 502, 503, 504) or attempt == tries - 1:
+                raise RuntimeError(f"{method}: HTTP {e.code}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+            if attempt == tries - 1:
+                raise
+        time.sleep(2 * (attempt + 1))
     if not res.get("ok"):
-        raise RuntimeError(f"{method}: {res}")
+        raise RuntimeError(f"{method}: {res.get('description')}")
     return res["result"]
 
 
