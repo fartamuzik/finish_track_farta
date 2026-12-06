@@ -1,0 +1,10 @@
+numpy
+scipy
+soundfile
+pyloudnorm
+librosa
+pedalboard
+matchering
+torch
+demucs
+safetensors
