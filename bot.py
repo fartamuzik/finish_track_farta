@@ -29,7 +29,8 @@ WORK = HERE / "work"
 BEATMIX = HERE / "beatmix"
 TOKEN = os.environ.get("TG_TOKEN", "").strip()
 API = os.environ.get("TG_API", "https://api.telegram.org").rstrip("/")
-ALLOWED = [x.strip().lstrip("@").lower() for x in os.environ.get("TG_ALLOWED", "").split(",") if x.strip()]
+ALLOWED = [re.sub(r"^(https?://)?(t\.me/)?@?", "", x.strip()).lower()
+           for x in os.environ.get("TG_ALLOWED", "").replace(";", ",").replace(" ", ",").split(",") if x.strip()]
 MTPROTO = bool(os.environ.get("TG_API_ID", "").strip() and os.environ.get("TG_API_HASH", "").strip())
 ARCHIVE_EXT = (".zip", ".rar", ".7z")
 AUDIO_EXT = (".wav", ".mp3", ".flac", ".aif", ".aiff", ".ogg", ".m4a")
@@ -289,6 +290,10 @@ def poll():
                     c = handle_message(st, m)
                     if c:
                         need_status.add(c)
+                else:  # подсказка, что вписать в TG_ALLOWED (видит только сам написавший)
+                    fr = m.get("from", {})
+                    say(m["chat"]["id"], "Этот бот приватный. Если это твой бот — впиши в секрет TG_ALLOWED "
+                        f"свой ник «{fr.get('username') or '(ника нет)'}» или id {fr.get('id')}.")
             elif "callback_query" in u:
                 cb = u["callback_query"]
                 if is_allowed(cb.get("from", {})):
