@@ -15,6 +15,25 @@ from common import (BAND_CENTRES, BAND_EDGES, SR, band_db, db, load, lufs, pad_t
 AUDIO_EXT = (".wav", ".flac", ".aif", ".aiff", ".mp3", ".ogg", ".m4a")
 
 
+def audible_span(x, floor_db=-70.0, tail_s=3.0, lead_keep_s=0.5, lead_min_s=30.0):
+    """Start/end samples of the audible part: trailing silence cut to a 3 s tail; leading silence cut
+    only when it is longer than 30 s — a clear export mistake (otherwise timing vs the project stays)."""
+    loud = np.flatnonzero(np.max(np.abs(x), axis=0) > 10 ** (floor_db / 20))
+    if not len(loud):
+        return 0, x.shape[1]
+    end = min(x.shape[1], int(loud[-1] + tail_s * SR))
+    start = int(loud[0] - lead_keep_s * SR) if loud[0] > lead_min_s * SR else 0
+    return max(0, start), end
+
+
+def trim_tail(x, floor_db=-70.0, tail_s=3.0):
+    """Drop the silent end of one track right after loading (all tracks start at 0, so timing is kept).
+    A 3-minute beat exported as 20-minute files would otherwise take gigabytes of memory."""
+    loud = np.flatnonzero(np.max(np.abs(x), axis=0) > 10 ** (floor_db / 20))
+    end = int(loud[-1] + tail_s * SR) if len(loud) else 1
+    return x[:, :min(x.shape[1], end)]
+
+
 def name_labels(names):
     """File stems without the shared project prefix FL puts in front ("Beat 5_Kick" → "Kick").
 
@@ -74,7 +93,7 @@ def load_stems(folder, overrides=None, log=print):
     files = [p for p in sorted(folder.iterdir()) if p.suffix.lower() in AUDIO_EXT]
     labels = name_labels([p.name for p in files])
     for p in files:
-        x = load(p)
+        x = trim_tail(load(p))
         if np.max(np.abs(x)) < 1e-5:
             log(f"  пропускаю тишину: {p.name}")
             continue
@@ -92,6 +111,11 @@ def load_stems(folder, overrides=None, log=print):
     n = max(t["x"].shape[1] for t in tracks)
     for t in tracks:
         t["x"] = pad_to(t["x"], n)
+    a, b = audible_span(sum(t["x"] for t in tracks))
+    if a > 0 or b < n:  # лишняя тишина из экспорта FL (бит на 3 минуты, а файлы на 20)
+        log(f"  обрезаю тишину: дорожки {n / SR / 60:.1f} мин, звук {(b - a) / SR / 60:.1f} мин")
+        for t in tracks:
+            t["x"] = t["x"][:, a:b]
     return tracks
 
 
@@ -435,6 +459,14 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
     peak = np.max(np.abs(mix))
     norm = undb(-6) / peak
     mix = mix * norm
+    # тишина в конце (а иногда и в начале) из экспорта FL — бит на 3 минуты не должен стать 20-минутным файлом
+    a, b = audible_span(mix)
+    if a > 0 or b < mix.shape[1]:
+        if mix.shape[1] - (b - a) > 10 * SR:
+            log(f"  обрезаю тишину: было {mix.shape[1] / SR / 60:.1f} мин, стало {(b - a) / SR / 60:.1f} мин")
+        mix = mix[:, a:b]
+        buses = {g: x[:, a:b] for g, x in buses.items()}
+    decisions["length_s"] = round(mix.shape[1] / SR, 1)
     save(out_dir / "premaster.wav", mix)
     stem_dir = out_dir / "processed_groups"
     stem_dir.mkdir(exist_ok=True)

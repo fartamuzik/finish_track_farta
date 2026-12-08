@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from automix import AUDIO_EXT, KEYWORDS, KICK, SKIP, name_labels
+from automix import AUDIO_EXT, KEYWORDS, KICK, SKIP, audible_span, name_labels, trim_tail
 from common import BAND_CENTRES, band_db, load, pad_to, save, undb
 
 
@@ -38,7 +38,7 @@ def auto_groups(stems_dir, work_dir, log=print, skip=()):
     tracks, result, by_name_skipped = {}, {n: "skip" for n in skip}, {}
     for p in files:
         named = _by_name(labels[p.name])
-        x = load(p)
+        x = trim_tail(load(p))
         if np.max(np.abs(x)) < 1e-5:
             result[p.name] = "skip"
             continue
@@ -54,6 +54,9 @@ def auto_groups(stems_dir, work_dir, log=print, skip=()):
         raise RuntimeError("в присланном нет дорожек со звуком (все файлы — тишина)")
     n = max(x.shape[1] for x, _ in tracks.values())
     beat = sum(pad_to(x, n) for x, _ in tracks.values())
+    a, b = audible_span(beat)  # лишняя тишина из экспорта FL — не разбирать её нейросетью
+    beat, n0 = beat[:, a:b], n
+    n = b - a
     sep_dir = work_dir / "_beat_stems"
     beat_path = work_dir / "_beat_sum.wav"
     save(beat_path, beat * (0.9 / max(1e-9, np.abs(beat).max())))
@@ -63,7 +66,7 @@ def auto_groups(stems_dir, work_dir, log=print, skip=()):
     scale = 0.9 / max(1e-9, np.abs(beat).max())
     info = {}
     for name, (x, named) in tracks.items():
-        t = pad_to(x, n).mean(axis=0) * scale
+        t = pad_to(x, n0)[:, a:b].mean(axis=0) * scale
         e = float(np.dot(t, t)) + 1e-20
         share = {g: float(np.dot(t, s) / e) for g, s in S.items()}
         g = max(share, key=share.get)
