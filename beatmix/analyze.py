@@ -6,6 +6,7 @@ import numpy as np
 
 from common import (SR, hf_cutoff, load, lufs, punch_db, report_bands_db, stereo_width, tonal_shape,
                     true_peak_db)
+from fx import decay_time
 
 GROUPS = ["drums", "bass", "other", "vocals"]
 _STEM_KEYS = {
@@ -25,6 +26,7 @@ def describe(x, sr=SR):
         "width_low": stereo_width(x, sr, 20, 120),
         "shape": tonal_shape(x, sr).tolist(),
         "bands": report_bands_db(x, sr).tolist(),
+        "decay": decay_time(x),  # насколько «мокрая» партия: время затухания нот, с (None — не понять)
     }
 
 
@@ -86,5 +88,7 @@ def merge_references(infos):
             d[k] = float(np.nanmean([h[k] for h in have]))
         for k in ("shape", "bands"):
             d[k] = np.mean([h[k] for h in have], axis=0).tolist()
+        dec = [h.get("decay") for h in have if h.get("decay") is not None]
+        d["decay"] = float(np.median(dec)) if dec else None
         out["stems"][g] = d
     return out

@@ -58,6 +58,8 @@ HELP = (
     "и коротко, что было не так.\n\n"
     "4) Если что-то не так — просто напиши, например: «снейр тише», «бочка +1», «808 тише на 2», "
     "«хэты чуть громче», «мелодия тише». Пересведу последний бит с этими правками.\n"
+    "Эффекты: «808 грязнее / чище», «ударные грязнее / чище», «мелодия влажнее / суше», «без ревера», "
+    "«дилэй на мелодию» (или «на вокал»), «убери дилэй».\n"
     "5) Понравилось — напиши «дорожки»: пришлю этот бит по дорожкам с той же обработкой, без мастеринга "
     "(трекаут для артиста).\n\n"
     "Ссылки на YouTube не подходят — нужен файл.\n"
@@ -396,6 +398,74 @@ def parse_tweaks(text):
     return {k: v for k, v in out.items() if v}
 
 
+FX_WORDS = ("ревер", "реверб", "влажн", "мокр", "простран", "суше", "сух", "дилэ", "дилей", "дилай", "delay",
+            "эхо", "грязн", "перегру", "сатур", "жирн", "сочн", "плёнк", "пленк", "теплее", "чище", "злее")
+
+
+def parse_fx(text):
+    """Effect requests: «808 грязнее», «ударные чище», «мелодия влажнее», «без ревера», «дилэй на мелодию»,
+    «убери дилэй». Returns (changes, the rest of the text for parse_tweaks)."""
+    fx, rest = {}, []
+    for clause in re.split(r"(?<!\d),(?!\d)|[;\n]| и ", text.lower()):
+        if not any(w in clause for w in FX_WORDS):
+            rest.append(clause)
+            continue
+        neg = any(w in clause for w in ("убер", "без ", "убрать", "не надо", "выключ", "отключ"))
+        if any(w in clause for w in ("дилэ", "дилей", "дилай", "delay", "эхо")):
+            g = "vocals" if any(w in clause for w in ("вокал", "голос", "чоп")) else "other"
+            fx.setdefault("delay", {})[g] = not neg
+        elif any(w in clause for w in ("ревер", "реверб", "влажн", "мокр", "простран", "суше", "сух")):
+            if neg:
+                fx["wet"] = -60.0
+            else:
+                less = any(w in clause for w in ("суше", "сух", "меньше", "убав", "тише"))
+                fx["wet"] = fx.get("wet", 0.0) + (-3.0 if less else 3.0)
+        elif any(w in clause for w in ("808", "бас", "саб")):
+            cleaner = neg or "чище" in clause
+            fx["sat808"] = fx.get("sat808", 0.0) + (-3.0 if cleaner else 3.0)
+        elif any(w in clause for w in ("ударн", "барабан", "драм", "бочк", "снейр", "хэт")):
+            cleaner = neg or "чище" in clause
+            fx["tape"] = round(fx.get("tape", 0.0) + (-0.15 if cleaner else 0.15), 2)
+        else:
+            rest.append(clause)
+    return fx, ", ".join(rest)
+
+
+def merge_fx(old, new):
+    out = {k: v for k, v in (old or {}).items()}
+    for k in ("sat808", "tape", "wet"):
+        if k in new:
+            out[k] = -60.0 if (k == "wet" and new[k] <= -30) else round(out.get(k, 0.0) + new[k], 2)
+            if k == "wet" and new[k] > 0 and old and old.get("wet", 0) <= -30:
+                out[k] = new[k]  # «без ревера», потом «влажнее» — начинаем заново
+    if "delay" in new:
+        d = set((old or {}).get("delay", []))
+        for g, on in new["delay"].items():
+            (d.add if on else d.discard)(g)
+        out["delay"] = sorted(d)
+    return {k: v for k, v in out.items() if v not in (0, 0.0, [], None)}
+
+
+def fmt_fx(f):
+    said = []
+    if f.get("sat808"):
+        said.append("808 " + ("грязнее" if f["sat808"] > 0 else "чище") + f" ({f['sat808']:+g} дБ перегруза)")
+    if f.get("tape"):
+        said.append("ударные " + ("грязнее" if f["tape"] > 0 else "чище") + f" ({f['tape'] * 100:+.0f}% плёнки)")
+    if f.get("wet"):
+        said.append("без ревера" if f["wet"] <= -30 else ("мелодия " + ("влажнее" if f["wet"] > 0 else "суше")
+                                                          + f" ({f['wet']:+g} дБ ревера)"))
+    if "delay" in f:
+        ru = {"other": "мелодию", "vocals": "вокал"}
+        d = f["delay"] if isinstance(f["delay"], dict) else {g: True for g in f["delay"]}
+        on, off = [ru[g] for g, v in d.items() if v], [ru[g] for g, v in d.items() if not v]
+        if on:
+            said.append("дилэй на " + " и ".join(on))
+        if off or not d:
+            said.append("без дилэя" + (" на " + " и ".join(off) if off else ""))
+    return ", ".join(said).replace("-", "−")
+
+
 def fmt_gains(g):
     return ", ".join(f"{PART_RU.get(k, k)} {v:+g} дБ".replace("-", "−") for k, v in g.items())
 
@@ -425,7 +495,8 @@ def handle_message(st, msg):
         return None
     items = items_of(msg)
     if not items:
-        tweaks = parse_tweaks(text) if text else {}
+        fxs, rest = parse_fx(text) if text else ({}, "")
+        tweaks = parse_tweaks(rest) if rest else {}
         want_tracks = (any(w in low for w in TRACKS_WORDS)  # «сейчас пришлю дорожки» — это не просьба
                        and not any(w in low for w in ("пришлю", "скину", "отправлю", "кидаю", "закину", "загружу")))
         last = st.get("last", {}).get(str(chat))
@@ -434,29 +505,34 @@ def handle_message(st, msg):
             for k, v in tweaks.items():
                 gains[k] = round(gains.get(k, 0.0) + v, 1)
             gains = {k: v for k, v in gains.items() if v}
-            st.setdefault("jobs", []).append(dict(last, gains=gains, t=int(time.time()), export=True,
-                                                  send_masters=bool(tweaks)))
+            st.setdefault("jobs", []).append(dict(last, gains=gains, fx=merge_fx(last.get("fx"), fxs),
+                                                  t=int(time.time()), export=True, send_masters=bool(tweaks or fxs)))
             say(chat, f"📦 Готовлю последний бит («{last['preset']}») по дорожкам — каждая с той же обработкой, "
                       "без мастеринга, WAV 24 бит, одним архивом."
                       + (f"\nС правками: {fmt_gains(gains)}." if gains else "")
-                      + ("\nМастеры с новыми правками тоже пришлю." if tweaks else "")
+                      + (f"\nЭффекты: {fmt_fx(merge_fx(last.get('fx'), fxs))}." if fxs else "")
+                      + ("\nМастеры с новыми правками тоже пришлю." if (tweaks or fxs) else "")
                       + "\nМинут через 10–20.")
             return None
         if want_tracks:
             say(chat, "Дорожки готовлю для последнего сведённого бита, а его у меня пока нет — пришли дорожки и референс.")
             return None
-        if tweaks and last:
+        if (tweaks or fxs) and last:
             gains = dict(last.get("gains", {}))
             for k, v in tweaks.items():
                 gains[k] = round(gains.get(k, 0.0) + v, 1)
             gains = {k: v for k, v in gains.items() if v}
-            job = dict(last, gains=gains, t=int(time.time()))
+            fx_all = merge_fx(last.get("fx"), fxs)
+            job = dict(last, gains=gains, fx=fx_all, t=int(time.time()))
             st.setdefault("jobs", []).append(job)
-            say(chat, f"🎚 Пересвожу последний бит («{last['preset']}»): {fmt_gains(tweaks)}."
-                      + (f"\nВсего правок к первому варианту: {fmt_gains(gains)}." if gains != tweaks else "")
+            now = ", ".join(x for x in (fmt_gains(tweaks), fmt_fx(fxs) if fxs else "") if x)
+            total = ", ".join(x for x in (fmt_gains(gains), fmt_fx(fx_all)) if x)
+            say(chat, f"🎚 Пересвожу последний бит («{last['preset']}»): {now}."
+                      + (f"\nВсего правок к первому варианту: {total}." if total and total != now else
+                         "\nДругих правок не остаётся — будет как первый вариант." if not total else "")
                       + "\nПришлю минут через 10–20.")
             return None  # задание уже в очереди; статус «жду дорожки» тут не нужен
-        if tweaks:
+        if tweaks or fxs:
             say(chat, "Правки применяются к последнему сведённому биту, а его у меня пока нет — пришли дорожки и референс.")
         elif text:
             say(chat, "Пришли дорожки и референс файлами или ссылками. /help — подробнее.")
@@ -778,6 +854,33 @@ def summary_from_report(report_md, preset):
     return "\n".join(out)
 
 
+def fx_summary(out):
+    """What the effects did, from mix_decisions.json."""
+    try:
+        d = json.loads((out / "mix_decisions.json").read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    lines = []
+    s = d.get("saturation_808") or {}
+    if s.get("drive_db"):
+        lines.append(f"808 — сатурация {s['drive_db']:g} дБ (стало слышнее в телефоне)")
+    elif s.get("ref_harmonics_db") is not None:
+        lines.append("808 — сатурация не нужна (гармоник уже не меньше, чем у рефа)")
+    t = d.get("drum_tape") or {}
+    if t.get("mix"):
+        lines.append(f"ударные — «плёнка» {t['mix']:.0%}")
+    r = d.get("reverb") or {}
+    if r.get("wet_db") is not None:
+        lines.append(f"мелодия — ревер {r['wet_db']:+.0f} дБ".replace("-", "−"))
+    elif r:
+        lines.append("мелодия — ревер не нужен (у рефа не «мокрее»)")
+    dl = d.get("delay") or {}
+    if dl.get("groups"):
+        lines.append("дилэй на " + " и ".join({"other": "мелодию", "vocals": "вокал"}.get(g, g)
+                                              for g in dl["groups"]) + f" ({dl.get('bpm', 0):.0f} BPM)")
+    return ("\nЭффекты: " + "; ".join(lines)) if lines else ""
+
+
 def ffmpeg(src, dest, *args):
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), *args, str(dest)], check=True)
     return dest
@@ -869,6 +972,12 @@ async def do_job(tr, job, idx):
         cmd += ["--gain", f"{k}={v}"]
     if job.get("export"):
         cmd.append("--export-tracks")
+    f = job.get("fx", {})
+    for k in ("sat808", "tape", "wet"):
+        if f.get(k):
+            cmd += [f"--{k}", str(f[k])]
+    for g in f.get("delay", []):
+        cmd += ["--delay", g]
     r = subprocess.run(cmd, capture_output=True, text=True)
     log(f"beatmix exit code {r.returncode}")  # подробностей в лог не пишем: репозиторий публичный
     if r.returncode != 0:
@@ -892,6 +1001,7 @@ async def do_job(tr, job, idx):
     summary = summary_from_report(rep, job["preset"])
     if job.get("gains"):
         summary += f"\nТвои правки: {fmt_gains(job['gains'])}"
+    summary += fx_summary(out)
     if masters:
         try:
             import soundfile

@@ -41,6 +41,9 @@ def separate(path, out_dir, threads=None):
     ref = wav.mean(0)
     mean, std = ref.mean(), ref.std() + 1e-8
     with torch.no_grad():
+        import random
+        random.seed(0)  # shifts=1 сдвигает звук на случайную величину — фиксируем, чтобы пересведение
+        torch.manual_seed(0)  # с правками разбирало бит так же, как в первый раз
         est = apply_model(model, ((wav - mean) / std)[None], split=True, overlap=0.25, shifts=1,
                           segment=7.8)[0]
     est = est * std + mean

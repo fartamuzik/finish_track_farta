@@ -148,6 +148,14 @@ DRUM_PARALLEL = 0.4      # parallel (New York) compression blend on the drum bus
 KICK_SHAPER = False      # transient shaper on tracks marked as kick (off: no audible gain here)
 USER_GAINS = {}  # её правки после прослушивания, дБ: kick / snare / hats — как фейдер в FL до сведения;
                  # drums / bass / other / vocals — сдвиг группы после выставления баланса
+# эффекты (fx.py): сатурация 808 — по гармоникам рефа; «плёнка» на ударные — (драйв дБ, доля параллели);
+# ревер на мелодию — только если реф заметно «мокрее»; дилэй — только по её просьбе (группы)
+SAT_808 = True
+SAT_808_EXTRA_DB = 0.0   # её «808 грязнее / чище»
+DRUM_TAPE = (6.0, 0.3)
+REVERB = True
+REVERB_EXTRA_DB = 0.0    # её «мелодия влажнее / суше»
+DELAY_GROUPS = []        # «дилэй на мелодию» → ["other"], «на вокал» → ["vocals"]
 EXPORT_TRACKS = False  # «пришли дорожки»: каждая дорожка с той же обработкой, без мастеринга
 DRUM_ROLE_BALANCE = False  # kick/snare/hats like the reference drums (off: copies a bright ref's hats)
 LOCK_GROUPS = set()      # groups whose level relative to the beat must stay as the producer set it
@@ -363,7 +371,7 @@ def _envelope(x, block):
     return e.reshape(nb, block).mean(axis=1)
 
 
-def export_tracks(tracks, buses, linear, norm, span, mono, out, log=print):
+def export_tracks(tracks, buses, linear, norm, span, mono, out, log=print, sends=None, wet_buses=None):
     """Each track with the same processing as in the mix, no mastering; the tracks add up to premaster.wav.
 
     Linear steps of the group (EQ, stereo width, mono lows) are applied to every track exactly; the rest
@@ -394,15 +402,22 @@ def export_tracks(tracks, buses, linear, norm, span, mono, out, log=print):
         floor = 1e-12 + 1e-6 * float(e_in.max())
         gain = np.sqrt((e_out + floor * 1e-2) / (e_in + floor))
         gain = np.interp(np.arange(lin_bus.shape[1]), np.arange(len(gain)) * block + block / 2, gain)
-        total = np.zeros_like(y_bus)
+        target = y_bus
+        if sends and g in sends:  # ревер / дилэй — линейные посылы: тот же посыл с каждой дорожки
+            target = wet_buses[g] * norm
+            if mono:
+                target = mono_low(target)
+        total = np.zeros_like(target)
         for t in ts:
             y = lin(t["x"], g)[:, a:b]
+            y = (y * gain[None, :]).astype(np.float32)
+            if sends and g in sends:
+                y = (y + sum(f(y) for f in sends[g])).astype(np.float32)
             if mono:
                 y = mono_low(y)
-            y = (y * gain[None, :]).astype(np.float32)
             total += y
             save(out / (t["name"].rsplit(".", 1)[0] + ".wav"), y)
-        err = float(db(np.sqrt(np.mean((total - y_bus) ** 2)) + 1e-12) - db(np.sqrt(np.mean(y_bus ** 2)) + 1e-12))
+        err = float(db(np.sqrt(np.mean((total - target) ** 2)) + 1e-12) - db(np.sqrt(np.mean(target ** 2)) + 1e-12))
         report[g] = {"tracks": len(ts), "error_db": round(err, 1)}
     log("  дорожки по отдельности: " + ", ".join(f"{g} {v['tracks']} шт. (расхождение {v['error_db']} дБ)"
                                                  for g, v in report.items()))
@@ -448,6 +463,30 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
             t["x"], hp = adaptive_highpass(t["x"], 120)
         decisions["tracks"].append({"name": t["name"], "group": t["group"],
                                     "highpass_hz": round(hp) if hp else None})
+
+    # saturation, per track (so the tracks still add up when exported one by one)
+    from fx import match_808, saturate
+    bass_ts = [t for t in tracks if t["group"] == "bass"]
+    rs_bass = ref["stems"].get("bass", {})
+    if bass_ts and SAT_808:
+        drive, info = (match_808(sum(t["x"] for t in bass_ts), rs_bass["shape"], tonal_shape)
+                       if rs_bass.get("present") else (None, {}))
+        if SAT_808_EXTRA_DB:
+            drive = max(0.0, (drive or (6.0 if SAT_808_EXTRA_DB > 0 else 0.0)) + SAT_808_EXTRA_DB)
+            info["extra_db"] = SAT_808_EXTRA_DB
+        if drive:
+            for t in bass_ts:
+                t["x"] = saturate(t["x"], drive)
+            info["drive_db"] = drive
+            log(f"  808: сатурация {drive:g} дБ (гармоники {info.get('harmonics_db')} → "
+                f"{info.get('harmonics_after_db', '?')}, у рефа {info.get('ref_harmonics_db')})")
+        decisions["saturation_808"] = info
+    if DRUM_TAPE and DRUM_TAPE[0] > 0 and DRUM_TAPE[1] > 0:
+        for t in tracks:
+            if t["group"] == "drums":
+                t["x"] = saturate(t["x"], DRUM_TAPE[0], mix=DRUM_TAPE[1])
+        decisions["drum_tape"] = {"drive_db": DRUM_TAPE[0], "mix": DRUM_TAPE[1]}
+        log(f"  ударные: «плёнка» {DRUM_TAPE[0]:g} дБ, {DRUM_TAPE[1]:.0%} параллельно")
 
     # drums: punchier kick, then kick / snare / hats balanced among themselves like the reference
     for t in tracks:
@@ -539,6 +578,29 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
         buses["bass"] = kick_duck(buses["bass"], sum(kick), depth_db=DUCK_DB)
         decisions["kick_duck_db"] = DUCK_DB
 
+    # sends: reverb on the melody (as wet as the reference), delay on request — linear, so exact per track
+    from fx import apply_reverb, delay as fx_delay, match_reverb, tempo
+    dry_buses, sends = {}, {}
+    if "other" in buses and (REVERB or REVERB_EXTRA_DB > 0) and REVERB_EXTRA_DB > -30:
+        params, info = match_reverb(buses["other"], rs.get("other", {}).get("decay"), REVERB_EXTRA_DB)
+        decisions["reverb"] = info
+        if params:
+            dry = buses["other"]
+            apply_reverb(dry, params, dry)  # считает уровень посыла от всей группы
+            sends.setdefault("other", []).append(lambda x, p=params: apply_reverb(x, p) - x)
+            log(f"  мелодия: ревер (комната {params['room']:.2f}, {params['wet_db']:+.0f} дБ; затухание "
+                f"{info.get('decay_s')} с → как у рефа {info.get('ref_decay_s')} с)")
+    groups_delay = [g for g in DELAY_GROUPS if g in buses]
+    if groups_delay:
+        bpm = tempo(sum(buses.values()))
+        decisions["delay"] = {"groups": groups_delay, "bpm": round(bpm, 1)}
+        for g in groups_delay:
+            sends.setdefault(g, []).append(lambda x, b=bpm: fx_delay(x, b) - x)
+        log(f"  дилэй на {', '.join(groups_delay)} — в такт, {bpm:.0f} BPM")
+    for g, fxs in sends.items():
+        dry_buses[g] = buses[g]
+        buses[g] = buses[g] + sum(f(buses[g]) for f in fxs)
+
     mix = sum(buses.values())
     if ref["mix"]["width_low"] < -15 and stereo_width(mix, SR, 20, 120) > -20:
         mix = mono_low(mix)
@@ -553,6 +615,7 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
             log(f"  обрезаю тишину: было {mix.shape[1] / SR / 60:.1f} мин, стало {(b - a) / SR / 60:.1f} мин")
         mix = mix[:, a:b]
         buses = {g: x[:, a:b] for g, x in buses.items()}
+        dry_buses = {g: x[:, a:b] for g, x in dry_buses.items()}
     decisions["length_s"] = round(mix.shape[1] / SR, 1)
     save(out_dir / "premaster.wav", mix)
     stem_dir = out_dir / "processed_groups"
@@ -567,8 +630,9 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
         d["rel_after"] = round(lufs(x) - L_mix, 1)
         d["balance_change_db"] = round(d["rel_after"] - d["rel_before"], 1)
     if EXPORT_TRACKS:
-        decisions["tracks_export"] = export_tracks(tracks, buses, linear, norm, (a, b),
-                                                   "mono_below_hz" in decisions, out_dir / "tracks", log)
+        decisions["tracks_export"] = export_tracks(tracks, {**buses, **dry_buses}, linear, norm, (a, b),
+                                                   "mono_below_hz" in decisions, out_dir / "tracks", log,
+                                                   sends, {g: buses[g] for g in dry_buses})
     decisions["premaster"] = describe(mix)
     decisions["original_mix"] = describe(orig_mix * (undb(-6) / np.max(np.abs(orig_mix))))
     with open(out_dir / "mix_decisions.json", "w") as f:

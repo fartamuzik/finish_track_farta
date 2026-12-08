@@ -35,7 +35,8 @@ PRESETS_FILE = Path(__file__).resolve().parent / "presets.json"
 DEFAULT_PRESET = "КБ Биты"
 FALLBACK = {"keep": [], "max_move": am.MAX_BALANCE_MOVE, "duck_db": am.DUCK_DB,
             "drum_parallel": am.DRUM_PARALLEL, "target_lufs": -12.0, "loud": 1.5,
-            "full_match": False, "eq_strength": 1.0}
+            "full_match": False, "eq_strength": 1.0,
+            "sat_808": True, "drum_tape": [0.0, 0.0], "reverb": True}
 
 
 def all_presets():
@@ -78,6 +79,12 @@ def main():
     ap.add_argument("--drum-parallel", type=float, help="parallel compression blend on drums (0 = off)")
     ap.add_argument("--export-tracks", action="store_true",
                     help="ещё и каждая дорожка с той же обработкой, без мастеринга → out/tracks/")
+    ap.add_argument("--sat808", type=float, default=0.0, help="808 грязнее (+дБ драйва) / чище (−)")
+    ap.add_argument("--tape", type=float, default=0.0, help="ударные грязнее (+доля «плёнки», напр. 0.15) / чище (−)")
+    ap.add_argument("--wet", type=float, default=0.0, help="мелодия влажнее (+дБ ревера) / суше (−; −60 = без ревера)")
+    ap.add_argument("--delay", action="append", default=[], choices=["other", "vocals"],
+                    help="дилэй в такт на мелодию (other) / вокал (vocals)")
+    ap.add_argument("--no-fx", action="store_true", help="без сатурации, ревера и дилэя")
     ap.add_argument("--gain", action="append", default=[], metavar="PART=DB",
                     help="её правка после прослушивания: kick/snare/hats/drums/bass/other/vocals, напр. snare=-2")
     a = ap.parse_args()
@@ -141,6 +148,19 @@ def main():
         gains[k.strip()] = gains.get(k.strip(), 0.0) + float(v)
     am.USER_GAINS = {k: v for k, v in gains.items() if v}
     am.EXPORT_TRACKS = a.export_tracks
+    tape = list(preset.get("drum_tape") or [0.0, 0.0])
+    if a.tape:
+        tape = [tape[0] or 6.0, round(max(0.0, min(1.0, tape[1] + a.tape)), 2)]
+    am.SAT_808 = bool(preset.get("sat_808", True)) and not a.no_fx
+    am.SAT_808_EXTRA_DB = 0.0 if a.no_fx else a.sat808
+    am.DRUM_TAPE = (0.0, 0.0) if a.no_fx else tuple(tape)
+    am.REVERB = bool(preset.get("reverb", True)) and not a.no_fx
+    am.REVERB_EXTRA_DB = 0.0 if a.no_fx else a.wet
+    am.DELAY_GROUPS = [] if a.no_fx else a.delay
+    fx_said = [f"808 {a.sat808:+g} дБ сатурации" if a.sat808 else "", f"плёнка на ударных {tape[1]:.0%}" if tape[1] else "",
+               f"ревер {a.wet:+g} дБ" if a.wet else "", "дилэй на " + "/".join(a.delay) if a.delay else ""]
+    if any(fx_said):
+        print("  эффекты: " + ", ".join(f for f in fx_said if f))
     if am.USER_GAINS:
         print("  правки: " + ", ".join(f"{k} {v:+g} дБ" for k, v in am.USER_GAINS.items()))
     _, dec = am.automix(a.stems, ref, out, overrides)
