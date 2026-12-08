@@ -40,7 +40,7 @@ AUDIO_EXT = (".wav", ".mp3", ".flac", ".aif", ".aiff", ".ogg", ".m4a")
 REF_WORDS = ("реф", "ref", "оригинал", "original")
 URL_RE = re.compile(r"https?://\S+")
 BOTAPI_DOWNLOAD = 20 * 1024 * 1024
-BOTAPI_UPLOAD = 49 * 1024 * 1024
+BOTAPI_UPLOAD = 48_000_000  # Telegram пускает от бота до 50 МБ (десятичных) вместе с обёрткой запроса
 TIME_BUDGET = 50 * 60  # секунд на один запуск (лимит задания в workflow — 60 минут)
 UA = {"User-Agent": "Mozilla/5.0 (beat-mix-bot)"}
 
@@ -100,10 +100,23 @@ def tg_upload(method, chat, field, path, caption=""):
                   f"filename*=UTF-8''{fname}\r\nContent-Type: application/octet-stream\r\n\r\n").encode())
     parts.append(Path(path).read_bytes())
     parts.append(f"\r\n--{boundary}--\r\n".encode())
-    req = urllib.request.Request(f"{API}/bot{TOKEN}/{method}", data=b"".join(parts),
-                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        res = json.loads(r.read().decode("utf-8"))
+    body = b"".join(parts)
+    for attempt in range(3):
+        req = urllib.request.Request(f"{API}/bot{TOKEN}/{method}", data=body,
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                res = json.loads(r.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 413:
+                raise RuntimeError("too big") from None  # больше, чем Telegram принимает от бота
+            if e.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise RuntimeError(f"{method}: HTTP {e.code}") from None
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+            if attempt == 2:
+                raise RuntimeError(f"{method}: нет связи с Telegram") from None
+        time.sleep(5 * (attempt + 1))
     if not res.get("ok"):
         raise RuntimeError(f"{method}: {res.get('description')}")
 
@@ -691,19 +704,35 @@ async def do_job(tr, job, idx):
     say(chat, summary_from_report(rep, job["preset"]))
     for w in masters:
         a = ffmpeg(w, out / (w.stem + ".mp3"), "-b:a", "320k")
-        await tr.send(chat, a, f"{w.stem} — послушать", audio=True)
-    # WAV до 50 МБ — обычным путём; больше — через MTProto (если есть ключи my.telegram.org),
-    # а если и так не вышло — FLAC (без потерь, в ~2 раза меньше)
-    for w in masters:
         try:
-            await tr.send(chat, w, f"{w.name} — для FL / выгрузки")
-        except RuntimeError:
-            f = ffmpeg(w, out / (w.stem + ".flac"))
+            await tr.send(chat, a, f"{w.stem} — послушать", audio=True)
+        except RuntimeError as e:
+            log(f"mp3 send: {e}")
+    # Telegram пускает от бота файлы до 50 МБ: WAV 24 бит — это примерно 3 минуты.
+    # Длиннее — FLAC 24 бит (без потерь, FL открывает), ещё длиннее — FLAC 16 бит.
+    for w in masters:
+        variants = [(lambda w=w: w, "WAV 24 бит"),
+                    (lambda w=w: ffmpeg(w, out / (w.stem + ".flac")),
+                     "FLAC 24 бит — без потерь, WAV не пролез в лимит Telegram 50 МБ"),
+                    (lambda w=w: ffmpeg(w, out / (w.stem + " 16bit.flac"), "-af", "aresample=osf=s16:dither_method=triangular",
+                                        "-sample_fmt", "s16"),
+                     "FLAC 16 бит — 24-битный не пролез в лимит Telegram 50 МБ")]
+        for make, what in variants:
             try:
-                await tr.send(chat, f, f"{f.name} — для FL / выгрузки (FLAC без потерь: WAV не пролез)")
-            except RuntimeError:
-                say(chat, f"«{w.name}» не влезает в 50 МБ даже во FLAC — нужны ключи my.telegram.org.")
-    await tr.send(chat, rep, "полный отчёт")
+                f = make()
+                await tr.send(chat, f, f"{w.stem} — {what}")
+                break
+            except RuntimeError as e:
+                if str(e) != "too big":
+                    log(f"send master: {e}")
+                    say(chat, f"«{w.name}» не отправился: {e}")
+                    break
+        else:
+            say(chat, f"«{w.name}» не влезает в лимит Telegram 50 МБ даже во FLAC 16 бит — напиши Claude.")
+    try:
+        await tr.send(chat, rep, "полный отчёт")
+    except RuntimeError as e:
+        log(f"report send: {e}")
     shutil.rmtree(jd, ignore_errors=True)
 
 
