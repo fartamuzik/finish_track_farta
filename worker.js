@@ -1,11 +1,12 @@
-// Бот «Сведение» — Cloudflare Worker: будильник + загрузка больших файлов.
+// Бот «Сведение» — Cloudflare Worker: будильник + большие файлы туда (/upload, /part) и обратно (/get).
 // Переменные: TG_TOKEN, GH_TOKEN (Secret), GH_REPO (Text). Триггер: Cron * * * * *
 export default {
   async scheduled(e, env, ctx) { ctx.waitUntil(check(env).then(r => console.log(r))); },
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const u = new URL(req.url);
     if (u.pathname === "/upload") return page(env);
     if (u.pathname === "/part" && req.method === "POST") return part(req, u, env);
+    if (u.pathname === "/get") return get(u, env, ctx);
     return new Response(await check(env));
   },
 };
@@ -16,13 +17,17 @@ async function page(env) {
   return new Response(r.body, { status: r.status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
 }
 
+async function sign(env, text) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(env.TG_TOKEN.trim()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = [...new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(text)))];
+  return mac.map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+
 // кусок файла (до 19 МБ) → документом от бота в чат; ссылку подписал бот
 async function part(req, u, env) {
   const [chat, sig] = (u.searchParams.get("t") || "").split(".");
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", enc.encode(env.TG_TOKEN.trim()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const mac = [...new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode("upload:" + chat)))];
-  if (!/^\d+$/.test(chat || "") || sig !== mac.map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 32))
+  if (!/^\d+$/.test(chat || "") || sig !== await sign(env, "upload:" + chat))
     return Response.json({ ok: false, error: "ссылка не подходит — открой кнопку в боте заново" }, { status: 403 });
   const fd = new FormData();
   fd.append("chat_id", chat);
@@ -32,6 +37,25 @@ async function part(req, u, env) {
   if (!t.ok) return Response.json({ ok: false, error: t.description, retry_after: (t.parameters || {}).retry_after }, { status: 502 });
   const doc = t.result.document || t.result.audio || t.result.video || {};
   return Response.json({ ok: true, mid: t.result.message_id, fid: doc.file_id });
+}
+
+// ссылка «скачать WAV целиком»: бот разрезал мастер на куски по 19 МБ, здесь они склеиваются обратно
+async function get(u, env, ctx) {
+  const q = u.searchParams, p = q.get("p") || "", n = q.get("n") || "master.wav", size = Number(q.get("s"));
+  if (!p || !size || q.get("k") !== await sign(env, ["get", p, n, size].join(":")))
+    return new Response("Ссылка не подходит", { status: 403 });
+  const tok = env.TG_TOKEN.trim(), urls = [];
+  for (const fid of p.split(",")) {
+    const r = await (await fetch(`https://api.telegram.org/bot${tok}/getFile?file_id=${encodeURIComponent(fid)}`)).json();
+    if (!r.ok) return new Response("Файл больше недоступен — попроси бота свести заново", { status: 410 });
+    urls.push(`https://api.telegram.org/file/bot${tok}/${r.result.file_path}`);
+  }
+  const { readable, writable } = new FixedLengthStream(size);
+  ctx.waitUntil((async () => {
+    for (const url of urls) await (await fetch(url)).body.pipeTo(writable, { preventClose: true });
+    await writable.close();
+  })());
+  return new Response(readable, { headers: { "Content-Type": "audio/wav", "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(n)}` } });
 }
 
 async function check(env) {

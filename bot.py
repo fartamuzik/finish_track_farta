@@ -89,11 +89,13 @@ def tg(method, params=None, timeout=60, tries=5):
     return res["result"]
 
 
-def tg_upload(method, chat, field, path, caption=""):
-    """sendAudio / sendDocument through the Bot API (files up to ~50 MB)."""
+def tg_upload(method, chat, field, path, caption="", silent=False):
+    """sendAudio / sendDocument through the Bot API (files up to ~50 MB). Returns the sent message."""
     boundary = "----mix" + uuid.uuid4().hex
     parts = []
-    for k, v in (("chat_id", str(chat)), ("caption", caption[:1000])):
+    fields = [("chat_id", str(chat)), ("caption", caption[:1000])] + (
+        [("disable_notification", "true"), ("disable_content_type_detection", "true")] if silent else [])
+    for k, v in fields:
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
     fname = urllib.parse.quote(Path(path).name)
     parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
@@ -119,6 +121,7 @@ def tg_upload(method, chat, field, path, caption=""):
         time.sleep(5 * (attempt + 1))
     if not res.get("ok"):
         raise RuntimeError(f"{method}: {res.get('description')}")
+    return res["result"]
 
 
 def say(chat, text, buttons=None, reply_to=None, keyboard=None):
@@ -240,6 +243,52 @@ def fetch_parts(item, dest_dir):
         raise RuntimeError(f"«{item['name']}» собрался не целиком — загрузи его ещё раз кнопкой «{BIG_BUTTON}»")
     drop_parts(item, parts)
     return path
+
+
+# ------------------------------------------------------------------ WAV больше 50 МБ — ссылкой
+# Telegram пускает от бота файлы до 50 МБ, а отдаёт (getFile) до 20 МБ. Поэтому длинный мастер режется
+# на куски по 19 МБ, куски уходят в чат документами, а ссылка /get на воркере склеивает их обратно на лету.
+PIECE = 19 * 1024 * 1024
+
+
+def worker_base():
+    return UPLOAD_URL.rsplit("/upload", 1)[0] if UPLOAD_URL else ""
+
+
+def worker_can_get():
+    """The /get endpoint exists only in the updated worker (old one answers 200 with its status text)."""
+    if not worker_base():
+        return False
+    try:
+        urllib.request.urlopen(urllib.request.Request(worker_base() + "/get", headers=UA), timeout=30)
+    except urllib.error.HTTPError as e:
+        return e.code == 403
+    except Exception:
+        return False
+    return False
+
+
+def wav_link(fids, name, size):
+    import hashlib
+    import hmac
+    p = ",".join(fids)
+    k = hmac.new(TOKEN.encode(), ":".join(["get", p, name, str(size)]).encode(), hashlib.sha256).hexdigest()[:32]
+    return worker_base() + "/get?" + urllib.parse.urlencode({"p": p, "n": name, "s": size, "k": k})
+
+
+def send_in_pieces(chat, path):
+    """Upload a big file as ≤19 MB documents; returns a download link that glues them back."""
+    path = Path(path)
+    size, fids = path.stat().st_size, []
+    total = -(-size // PIECE)
+    with open(path, "rb") as fh:
+        for i in range(total):
+            piece = path.parent / f"{path.stem} — часть {i + 1} из {total}.part"
+            piece.write_bytes(fh.read(PIECE))
+            res = tg_upload("sendDocument", chat, "document", piece, silent=True)
+            fids.append(res["document"]["file_id"])
+            piece.unlink()
+    return wav_link(fids, path.name, size)
 
 
 def is_allowed(user):
@@ -709,8 +758,25 @@ async def do_job(tr, job, idx):
         except RuntimeError as e:
             log(f"mp3 send: {e}")
     # Telegram пускает от бота файлы до 50 МБ: WAV 24 бит — это примерно 3 минуты.
-    # Длиннее — FLAC 24 бит (без потерь, FL открывает), ещё длиннее — FLAC 16 бит.
+    # Длиннее — WAV целиком по ссылке (куски в чате + склейка на воркере); если воркер старый —
+    # FLAC 24 бит (без потерь, FL открывает), ещё длиннее — FLAC 16 бит.
+    links, big = [], [w for w in masters if w.stat().st_size > BOTAPI_UPLOAD and not MTPROTO]
+    if big and worker_can_get():
+        for w in big:
+            try:
+                links.append((w, send_in_pieces(chat, w)))
+            except Exception as e:
+                log(f"pieces: {type(e).__name__}: {e}")
+        if links:
+            text = ("⬇️ Мастеры WAV целиком — по кнопкам (откроется скачивание). Куски «часть … из …» выше "
+                    "нужны для этих ссылок — не удаляй их.")
+            if not say(chat, text, buttons=[[{"text": f"⬇️ {w.name} ({w.stat().st_size / 1e6:.0f} МБ)", "url": url}]
+                                            for w, url in links]):
+                say(chat, text.replace("по кнопкам", "по ссылкам") + "\n\n" +
+                    "\n\n".join(f"{w.name}:\n{url}" for w, url in links))
     for w in masters:
+        if any(w == lw for lw, _ in links):
+            continue
         variants = [(lambda w=w: w, "WAV 24 бит"),
                     (lambda w=w: ffmpeg(w, out / (w.stem + ".flac")),
                      "FLAC 24 бит — без потерь, WAV не пролез в лимит Telegram 50 МБ"),
