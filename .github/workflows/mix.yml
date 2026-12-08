@@ -36,6 +36,18 @@ jobs:
         id: poll
         run: python bot.py poll
 
+      - name: Archive tools for drum kits
+        if: steps.poll.outputs.kits == 'true'
+        run: |
+          which bsdtar || (sudo apt-get update -qq && sudo apt-get install -y -qq libarchive-tools p7zip-full)
+          pip install -q telethon cryptg
+
+      - name: Save drum kits
+        if: steps.poll.outputs.kits == 'true'
+        env:
+          KITS_TOKEN: ${{ secrets.KITS_TOKEN }}
+        run: python bot.py kits
+
       - name: Cache models and packages
         if: steps.poll.outputs.jobs == 'true'
         uses: actions/cache@v4
@@ -57,6 +69,12 @@ jobs:
       - name: Mix and master
         if: steps.poll.outputs.jobs == 'true'
         run: python bot.py run
+
+      - name: Drum kits sent while mixing
+        if: steps.poll.outputs.jobs == 'true'
+        env:
+          KITS_TOKEN: ${{ secrets.KITS_TOKEN }}
+        run: python bot.py kits
 
       - name: Save state
         if: always()

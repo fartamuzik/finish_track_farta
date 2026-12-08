@@ -3,6 +3,7 @@
 Работает в GitHub Actions (как клип-бот):
   python bot.py poll   — читает новые сообщения, отвечает, ставит задания в очередь (без тяжёлых библиотек)
   python bot.py run    — сводит и мастерит всё из очереди, присылает результат
+  python bot.py kits   — киты ударных из чата → приватный репозиторий KITS_REPO (секрет KITS_TOKEN)
 
 Секреты репозитория: TG_TOKEN, TG_ALLOWED (твой ник в Telegram, можно несколько через запятую).
 Необязательно: TG_API_ID и TG_API_HASH (my.telegram.org) — тогда большие архивы можно кидать прямо в бот.
@@ -39,6 +40,26 @@ ARCHIVE_EXT = (".zip", ".rar", ".7z")
 AUDIO_EXT = (".wav", ".mp3", ".flac", ".aif", ".aiff", ".ogg", ".m4a")
 REF_WORDS = ("реф", "ref", "оригинал", "original")
 URL_RE = re.compile(r"https?://\S+")
+# киты ударных: архив с подписью «кит» (или после сообщения «кит») не сводится, а сохраняется для Claude
+KITS_REPO = os.environ.get("KITS_REPO", "fartamuzik/farta-drums").strip()
+KIT_RE = re.compile(r"(?<![а-яёa-z])(кит|киты|кита|kit|kits|драмкит|drumkit|ударные|ударных)(?![а-яёa-z])")
+KIT_WINDOW = 3600  # «кит» без файлов: следующий час всё присланное — киты
+KIT_STOP = ("стоп", "готово", "хватит", "всё", "все", "stop")
+GIT_FILE_MAX = 95 * 1024 * 1024  # GitHub не принимает файлы больше 100 МБ
+KIT_CATS = [  # порядок важен: «kick loop» — луп, «open hat» — открытый раньше закрытого
+    ("loop", ("loop", "break", "луп", "брейк", "groove")),
+    ("kick", ("kick", "kik", "kck", "bd", "бочк", "кик")),
+    ("snare", ("snare", "snr", "sd", "снейр", "снэр", "снер", "малый", "rim", "рим")),
+    ("clap", ("clap", "clp", "клэп", "клеп", "клап", "хлоп")),
+    ("openhat", ("open", "oh", "ohh", "ohat", "открыт")),
+    ("hat", ("hat", "hh", "hihat", "chh", "хэт", "хет", "хай")),
+    ("cymbal", ("crash", "ride", "cymbal", "cym", "крэш", "краш", "райд", "тарел")),
+    ("perc", ("perc", "shaker", "shkr", "tamb", "conga", "bongo", "tom", "перк", "шейкер", "том")),
+    ("808", ("808", "bass", "sub", "бас", "саб")),
+    ("fx", ("fx", "riser", "impact", "sweep", "noise", "vinyl", "эффект", "шум")),
+]
+KIT_RU = {"kick": "бочки", "snare": "снейры", "clap": "клэпы", "hat": "хэты", "openhat": "открытые хэты",
+          "cymbal": "тарелки", "perc": "перкуссия", "808": "808/бас", "fx": "эффекты", "loop": "лупы", "other": "прочее"}
 BOTAPI_DOWNLOAD = 20 * 1024 * 1024
 BOTAPI_UPLOAD = 48_000_000  # Telegram пускает от бота до 50 МБ (десятичных) вместе с обёрткой запроса
 TIME_BUDGET = 50 * 60  # секунд на один запуск (лимит задания в workflow — 60 минут)
@@ -63,7 +84,10 @@ HELP = (
     "5) Понравилось — напиши «дорожки»: пришлю этот бит по дорожкам с той же обработкой, без мастеринга "
     "(трекаут для артиста).\n\n"
     "Ссылки на YouTube не подходят — нужен файл.\n"
-    "«отмена» — забыть присланное, /queue — что в очереди."
+    "«отмена» — забыть присланное, /queue — что в очереди.\n\n"
+    "🥁 Киты ударных для Claude: пришли архив (или ссылку) с подписью «кит» — не сведу, а распакую и сохраню "
+    "звуки, Claude будет брать их для битов. Много архивов подряд: напиши «кит», потом кидай архивы "
+    "(большие — кнопкой «📦 Большой файл»), в конце — «стоп»."
 )
 
 
@@ -494,6 +518,37 @@ def handle_message(st, msg):
             "В очереди: " + "; ".join(f"«{j['preset']}»" for j in q))
         return None
     items = items_of(msg)
+    km = st.setdefault("kit_mode", {})
+    kit_on = time.time() < km.get(str(chat), 0)
+    kit_word = bool(KIT_RE.search(low))
+    if not items and kit_word and len(low) <= 60:
+        km[str(chat)] = int(time.time()) + KIT_WINDOW
+        say(chat, "🥁 Принимаю киты ударных: присылай архивы (zip/rar/7z), ссылки на Яндекс Диск / Google Drive "
+                  f"или отдельные звуки — сводить не буду, распакую и сохраню для Claude. Большие — кнопкой «{BIG_BUTTON}». "
+                  "Закончишь — напиши «стоп».")
+        return None
+    if not items and kit_on and low in KIT_STOP:
+        km.pop(str(chat), None)
+        say(chat, "Ок, киты больше не принимаю — дальше снова свожу.")
+        return None
+    if items and (kit_word or kit_on or any(it.get("kit") for it in items)):
+        took, skipped = [], []
+        for it in items:
+            if it["kind"] in ("archive", "link", "audio"):
+                st.setdefault("kits", []).append(dict(it, chat=chat, t=int(time.time())))
+                took.append(it["name"])
+            else:
+                skipped.append(it["name"])
+                if it.get("manifest"):
+                    drop_parts(it)
+        if kit_on:
+            km[str(chat)] = int(time.time()) + KIT_WINDOW  # продлеваем, пока кидают
+        if took:
+            say(chat, "🥁 В киты: " + ", ".join(f"«{n}»" for n in took) + ". Распакую и сохраню через пару минут, "
+                      "потом напишу, сколько каких звуков.", reply_to=msg["message_id"])
+        if skipped:
+            say(chat, "Не аудио и не архив, пропускаю: " + ", ".join(f"«{n}»" for n in skipped))
+        return None
     if not items:
         fxs, rest = parse_fx(text) if text else ({}, "")
         tweaks = parse_tweaks(rest) if rest else {}
@@ -659,6 +714,7 @@ def poll():
     if out:
         with open(out, "a") as fh:
             fh.write(f"jobs={'true' if has else 'false'}\n")
+            fh.write(f"kits={'true' if st.get('kits') else 'false'}\n")
     log(f"updates: {len(ups)}, jobs: {len(st.get('jobs', []))}")
     return has
 
@@ -838,6 +894,139 @@ def collect_stems(root, dest):
             shutil.move(str(p), target)
             n += 1
     return n
+
+
+def kit_category(rel):
+    """Instrument of a drum sample from its file name, then its folder names."""
+    parts = [p.lower() for p in Path(rel).with_suffix("").parts]
+    for part in reversed(parts):  # имя файла важнее папки
+        toks = [t for t in re.split(r"[^a-zа-яё0-9]+", part) if t]
+        for cat, words in KIT_CATS:
+            for w in words:
+                if (len(w) <= 3 and w in toks) or (len(w) > 3 and w in part):
+                    return cat
+    return "other"
+
+
+def _slug(name):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .") or "kit"
+    return name[:80]
+
+
+def _git(repo_dir, *args, check=True):
+    auth = "AUTHORIZATION: basic " + __import__("base64").b64encode(
+        f"x-access-token:{os.environ.get('KITS_TOKEN', '').strip()}".encode()).decode()
+    r = subprocess.run(["git", "-c", f"http.extraheader={auth}", *args], cwd=repo_dir,
+                       capture_output=True, text=True)
+    if check and r.returncode != 0:
+        log(f"git {args[0]} failed ({r.returncode})")  # без подробностей: лог публичный
+        raise RuntimeError(f"git {args[0]}: не получилось — проверь секрет KITS_TOKEN (доступ Contents: Read and write "
+                           f"к репозиторию {KITS_REPO})")
+    return r
+
+
+async def save_kits():
+    """Kit archives from the chat → unpacked audio in the private repo KITS_REPO (kits/<name>/…), index.json."""
+    st = load_state()
+    kits = st.get("kits", [])
+    if not kits:
+        return
+    if not os.environ.get("KITS_TOKEN", "").strip():
+        if not st.get("kits_warned"):
+            say(kits[0]["chat"], "🥁 Киты получила, но сохранить их некуда: нет секрета KITS_TOKEN. Создай приватный "
+                                 f"репозиторий {KITS_REPO.split('/')[-1]} и токен с доступом Contents: Read and write к нему, "
+                                 "добавь его в секреты репозитория finish_track_farta под именем KITS_TOKEN. Присланное "
+                                 "не потеряется — сохраню, как только секрет появится.")
+            st["kits_warned"] = True
+            save_state(st)
+        return
+    repo = WORK / "kits_repo"
+    if repo.exists():
+        shutil.rmtree(repo)
+    WORK.mkdir(parents=True, exist_ok=True)
+    url = KITS_REPO if ("://" in KITS_REPO or KITS_REPO.startswith("/")) else f"https://github.com/{KITS_REPO}.git"
+    _git(WORK, "clone", "-q", "--depth", "1", url, str(repo))
+    if _git(repo, "rev-parse", "--verify", "HEAD", check=False).returncode != 0:
+        _git(repo, "checkout", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "mix-bot")
+    _git(repo, "config", "user.email", "mix-bot@users.noreply.github.com")
+    idx_path = repo / "index.json"
+    index = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.exists() else {"kits": []}
+    tr = Transport()
+    try:
+        while kits:
+            item = kits[0]
+            chat = item["chat"]
+            jd = WORK / f"kit_{item['t']}"
+            if jd.exists():
+                shutil.rmtree(jd)
+            jd.mkdir(parents=True)
+            try:
+                f = await tr.fetch(item, jd)
+                name = _slug(Path(f.name).stem if f.suffix.lower() in ARCHIVE_EXT or is_archive(f) else "отдельные звуки")
+                src = jd / "x"
+                if is_archive(f):
+                    unpack(f, src)
+                    f.unlink()
+                else:
+                    src.mkdir()
+                    shutil.move(str(f), src / f.name)
+                kids = [c for c in src.iterdir() if c.name != "__MACOSX"]
+                while len(kids) == 1 and kids[0].is_dir():  # архив = одна папка с китом — без лишнего уровня
+                    src = kids[0]
+                    kids = [c for c in src.iterdir() if c.name != "__MACOSX"]
+                dest_name, n = name, 2
+                while (repo / "kits" / dest_name).exists() and name != "отдельные звуки":
+                    dest_name, n = f"{name} ({n})", n + 1
+                dest = repo / "kits" / dest_name
+                counts, files, big = {}, [], 0
+                for p in sorted(src.rglob("*")):
+                    if not p.is_file() or p.suffix.lower() not in AUDIO_EXT or "__MACOSX" in p.parts or p.name.startswith("._"):
+                        continue
+                    if p.stat().st_size > GIT_FILE_MAX:
+                        big += 1
+                        continue
+                    rel = p.relative_to(src)
+                    cat = kit_category(rel)
+                    target = dest / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(p), target)
+                    counts[cat] = counts.get(cat, 0) + 1
+                    files.append({"path": str(target.relative_to(repo)), "cat": cat})
+                if not files:
+                    raise RuntimeError("в архиве нет звуков (wav/mp3/flac/aif)")
+                old = next((k for k in index["kits"] if k["name"] == dest_name), None)
+                if old:  # «отдельные звуки» копятся в одной папке
+                    for c, v in old.get("counts", {}).items():
+                        counts[c] = counts.get(c, 0) + v
+                    seen = {x["path"] for x in files}
+                    files = [x for x in old.get("files", []) if x["path"] not in seen] + files
+                index["kits"] = [k for k in index["kits"] if k["name"] != dest_name] + [
+                    {"name": dest_name, "added": time.strftime("%Y-%m-%d"), "counts": counts, "files": files}]
+                idx_path.write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-q", "-m", f"кит: {dest_name} ({len(files)} звуков)")
+                _git(repo, "push", "-q", "origin", "HEAD:main")
+                said = " · ".join(f"{KIT_RU.get(c, c)} {counts[c]}" for c in
+                                  [c for c, _ in KIT_CATS] + ["other"] if counts.get(c))
+                say(chat, f"✅ Кит «{dest_name}» сохранён: {len(files)} звуков — {said}."
+                          + (f"\nПропустила {big} файл(ов) больше 95 МБ (GitHub такие не принимает)." if big else "")
+                          + "\nClaude будет брать звуки отсюда.")
+            except Exception as e:
+                log(f"kit failed: {type(e).__name__}")
+                say(chat, f"❌ Кит «{item.get('name', '?')}» не сохранился: {e}")
+                _git(repo, "reset", "-q", "--hard", check=False)
+            finally:
+                shutil.rmtree(jd, ignore_errors=True)
+                if item.get("manifest"):
+                    drop_parts(item)
+                st = load_state()
+                st["kits"] = st.get("kits", [])[1:]
+                st.pop("kits_warned", None)
+                save_state(st)
+                kits = st["kits"]
+    finally:
+        await tr.stop()
 
 
 def summary_from_report(report_md, preset):
@@ -1106,8 +1295,10 @@ def main(argv):
         poll()
     elif cmd == "run":
         asyncio.run(run_all())
+    elif cmd == "kits":
+        asyncio.run(save_kits())
     else:
-        raise SystemExit("bot.py poll | run")
+        raise SystemExit("bot.py poll | run | kits")
 
 
 if __name__ == "__main__":
