@@ -24,6 +24,7 @@ jobs:
       TG_ALLOWED: ${{ secrets.TG_ALLOWED }}
       TG_API_ID: ${{ secrets.TG_API_ID }}
       TG_API_HASH: ${{ secrets.TG_API_HASH }}
+      UPLOAD_URL: https://mix-bot-trigger.kvyc2kgj4p.workers.dev/upload  # кнопка «📦 Большой файл»
     steps:
       - uses: actions/checkout@v4
 
