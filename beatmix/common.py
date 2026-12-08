@@ -1,6 +1,8 @@
 """Shared audio helpers: I/O, loudness, spectra, dynamics, true peak."""
 from math import gcd
 
+from pathlib import Path
+
 import numpy as np
 import pyloudnorm as pyln
 import soundfile as sf
@@ -24,7 +26,18 @@ REPORT_BANDS = [
 
 def load(path, sr=SR):
     """Load any audio file as float32 stereo array of shape (2, n) at `sr`."""
-    x, fs = sf.read(str(path), dtype="float32", always_2d=True)
+    try:
+        x, fs = sf.read(str(path), dtype="float32", always_2d=True)
+    except Exception:  # m4a / aac / opus and other formats libsndfile can't read: decode with ffmpeg
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td) / "decoded.wav"
+            r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(path), "-c:a", "pcm_f32le", str(tmp)],
+                               capture_output=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"не могу прочитать файл {Path(path).name}")
+            x, fs = sf.read(str(tmp), dtype="float32", always_2d=True)
     x = x.T
     if x.shape[0] == 1:
         x = np.vstack([x, x])

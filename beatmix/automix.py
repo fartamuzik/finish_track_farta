@@ -1,5 +1,6 @@
 """Mix a beat from its stems toward a reference: group balance, tone, dynamics, low-end mono."""
 import json
+import os
 import re
 from pathlib import Path
 
@@ -11,7 +12,21 @@ from analyze import GROUPS, describe
 from common import (BAND_CENTRES, BAND_EDGES, SR, band_db, db, load, lufs, pad_to, punch_db,
                     save, stereo_width, tonal_shape, undb)
 
-AUDIO_EXT = (".wav", ".flac", ".aif", ".aiff", ".mp3", ".ogg")
+AUDIO_EXT = (".wav", ".flac", ".aif", ".aiff", ".mp3", ".ogg", ".m4a")
+
+
+def name_labels(names):
+    """File stems without the shared project prefix FL puts in front ("Beat 5_Kick" → "Kick").
+
+    Without this a project called e.g. «Сведение», «Master beat» or «Current» makes every track look
+    like a mixdown, and all of them get skipped."""
+    stems = [Path(n).stem for n in names]
+    if len(stems) < 2:
+        return {n: s for n, s in zip(names, stems)}
+    pre = os.path.commonprefix([s.lower() for s in stems])
+    m = re.search(r".*[_\-\s.]", pre)  # cut back to the last separator inside the shared part
+    cut = len(m.group(0)) if m else 0
+    return {n: (s[cut:] or s) for n, s in zip(names, stems)}
 
 # keyword -> group. Checked against the lower-cased file name (Latin + Cyrillic).
 KEYWORDS = [
@@ -56,20 +71,24 @@ def load_stems(folder, overrides=None, log=print):
     folder = Path(folder)
     overrides = overrides or {}
     tracks = []
-    for p in sorted(folder.iterdir()):
-        if p.suffix.lower() not in AUDIO_EXT:
-            continue
+    files = [p for p in sorted(folder.iterdir()) if p.suffix.lower() in AUDIO_EXT]
+    labels = name_labels([p.name for p in files])
+    for p in files:
         x = load(p)
         if np.max(np.abs(x)) < 1e-5:
             log(f"  пропускаю тишину: {p.name}")
             continue
-        g = overrides.get(p.name) or classify(p.stem, x)
+        label = labels[p.name]
+        g = overrides.get(p.name) or classify(label, x)
         if g in (None, "skip"):
             log(f"  пропускаю (мастер-канал / не нужно): {p.name}")
             continue
-        is_kick = g == "kick" or any(k in p.stem.lower() for k in KICK)
+        is_kick = g == "kick" or any(k in label.lower() for k in KICK)
         g = "drums" if g == "kick" else g
         tracks.append({"name": p.name, "group": g, "x": x, "kick": is_kick})
+    if not tracks:
+        raise RuntimeError("не осталось ни одной дорожки: все файлы — тишина или похожи на готовый микс "
+                           f"({', '.join(p.name for p in files[:12])})")
     n = max(t["x"].shape[1] for t in tracks)
     for t in tracks:
         t["x"] = pad_to(t["x"], n)

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from automix import AUDIO_EXT, KEYWORDS, KICK, SKIP
+from automix import AUDIO_EXT, KEYWORDS, KICK, SKIP, name_labels
 from common import BAND_CENTRES, band_db, load, pad_to, save, undb
 
 
@@ -33,18 +33,25 @@ def low_share(x, fc=150):
 def auto_groups(stems_dir, work_dir, log=print, skip=()):
     from separate import separate
     stems_dir, work_dir = Path(stems_dir), Path(work_dir)
-    files = [p for p in sorted(stems_dir.iterdir()) if p.suffix.lower() in AUDIO_EXT]
-    tracks, result = {}, {}
+    files = [p for p in sorted(stems_dir.iterdir()) if p.suffix.lower() in AUDIO_EXT and p.name not in skip]
+    labels = name_labels([p.name for p in files])
+    tracks, result, by_name_skipped = {}, {n: "skip" for n in skip}, {}
     for p in files:
-        named = "skip" if p.name in skip else _by_name(p.stem)
-        if named == "skip":
-            result[p.name] = "skip"
-            continue
+        named = _by_name(labels[p.name])
         x = load(p)
         if np.max(np.abs(x)) < 1e-5:
             result[p.name] = "skip"
             continue
+        if named == "skip":
+            result[p.name] = "skip"
+            by_name_skipped[p.name] = x
+            continue
         tracks[p.name] = (x, named)
+    if not tracks and by_name_skipped:  # все названия «похожи на микс» — значит, это не про них; берём по звуку
+        log("  все названия похожи на готовый микс — определяю дорожки по звуку")
+        tracks = {name: (x, None) for name, x in by_name_skipped.items()}
+    if not tracks:
+        raise RuntimeError("в присланном нет дорожек со звуком (все файлы — тишина)")
     n = max(x.shape[1] for x, _ in tracks.values())
     beat = sum(pad_to(x, n) for x, _ in tracks.values())
     sep_dir = work_dir / "_beat_stems"

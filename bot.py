@@ -371,6 +371,13 @@ def send_status(st, chat):
         say(chat, status_text(p) + hint)
 
 
+def answer_cb(cb, text):
+    try:
+        tg("answerCallbackQuery", {"callback_query_id": cb["id"], "text": text}, tries=1)
+    except Exception:  # бот проснулся позже, чем Telegram ждёт ответа на кнопку, — не страшно
+        pass
+
+
 def handle_callback(st, cb):
     data = cb.get("data", "")
     chat = cb["message"]["chat"]["id"]
@@ -383,13 +390,17 @@ def handle_callback(st, cb):
     except (ValueError, IndexError):
         preset = names[0]
     if not (p.get("stems") and p.get("ref")):
-        tg("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Сначала пришли дорожки и референс"})
+        if any(j["chat"] == chat for j in st.get("jobs", [])):
+            answer_cb(cb, "Уже свожу")
+            return  # второе нажатие той же кнопки
+        answer_cb(cb, "Сначала пришли дорожки и референс")
+        say(chat, "Сначала пришли дорожки и референс.")
         return
     job = {"stems": p["stems"], "ref": p["ref"], "chat": chat, "preset": preset, "t": int(time.time())}
     st.setdefault("jobs", []).append(job)
     st["pending"] = {}
     n = len(st["jobs"])
-    tg("answerCallbackQuery", {"callback_query_id": cb["id"], "text": f"Свожу: {preset}"})
+    answer_cb(cb, f"Свожу: {preset}")
     say(chat, f"Принято: «{preset}». " + ("Начинаю" if n == 1 else f"В очереди {n}-й") +
         " — пришлю примерно через 10–20 минут.")
 
@@ -666,6 +677,14 @@ async def do_job(tr, job, idx):
     log(f"beatmix exit code {r.returncode}")  # подробностей в лог не пишем: репозиторий публичный
     if r.returncode != 0:
         tail = (r.stderr.strip().splitlines() or ["неизвестная ошибка"])[-1]
+        names = sorted(f.name for f in stems.iterdir())
+        logf = jd / "лог ошибки.txt"
+        logf.write_text("Файлы дорожек (%d): %s\nРеференс: %s\nПресет: %s\n\n--- вывод ---\n%s\n\n--- ошибка ---\n%s\n" % (
+            len(names), ", ".join(names), ref.name, job["preset"], r.stdout[-6000:], r.stderr[-6000:]), encoding="utf-8")
+        try:
+            await tr.send(chat, logf, "лог ошибки — перешли его Claude")
+        except Exception:
+            pass
         raise RuntimeError(f"сведение упало: {tail[:300]}")
     masters = sorted(out.glob("master *.wav"))
     rep = out / "report.md"
