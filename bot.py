@@ -97,9 +97,9 @@ def tg_upload(method, chat, field, path, caption="", silent=False):
         [("disable_notification", "true"), ("disable_content_type_detection", "true")] if silent else [])
     for k, v in fields:
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
-    fname = urllib.parse.quote(Path(path).name)
+    fname = Path(path).name.replace("\\", "_").replace('"', "'").replace("\r", " ").replace("\n", " ")
     parts.append((f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
-                  f"filename*=UTF-8''{fname}\r\nContent-Type: application/octet-stream\r\n\r\n").encode())
+                  f"filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode("utf-8"))
     parts.append(Path(path).read_bytes())
     parts.append(f"\r\n--{boundary}--\r\n".encode())
     body = b"".join(parts)
@@ -750,7 +750,17 @@ async def do_job(tr, job, idx):
         raise RuntimeError(f"сведение упало: {tail[:300]}")
     masters = sorted(out.glob("master *.wav"))
     rep = out / "report.md"
-    say(chat, summary_from_report(rep, job["preset"]))
+    summary = summary_from_report(rep, job["preset"])
+    if masters:
+        try:
+            import soundfile
+            dur = soundfile.info(str(masters[0])).duration
+            log(f"master: {dur:.0f} s, {masters[0].stat().st_size / 1e6:.0f} MB")
+            summary += f"\nДлина: {int(dur // 60)}:{int(dur % 60):02d}" + (
+                " — длинновато для бита, проверь экспорт из FL (нет ли лишнего в конце проекта)" if dur > 600 else "")
+        except Exception as e:
+            log(f"duration: {type(e).__name__}")
+    say(chat, summary)
     for w in masters:
         a = ffmpeg(w, out / (w.stem + ".mp3"), "-b:a", "320k")
         try:
@@ -761,7 +771,7 @@ async def do_job(tr, job, idx):
     # Длиннее — WAV целиком по ссылке (куски в чате + склейка на воркере); если воркер старый —
     # FLAC 24 бит (без потерь, FL открывает), ещё длиннее — FLAC 16 бит.
     links, big = [], [w for w in masters if w.stat().st_size > BOTAPI_UPLOAD and not MTPROTO]
-    if big and worker_can_get():
+    if big and worker_base():
         for w in big:
             try:
                 links.append((w, send_in_pieces(chat, w)))
