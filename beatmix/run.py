@@ -76,6 +76,8 @@ def main():
     ap.add_argument("--max-move", type=float, help="max dB a group (e.g. the 808) may move per pass")
     ap.add_argument("--duck-db", type=float, help="808 dip under the kick, dB")
     ap.add_argument("--drum-parallel", type=float, help="parallel compression blend on drums (0 = off)")
+    ap.add_argument("--gain", action="append", default=[], metavar="PART=DB",
+                    help="её правка после прослушивания: kick/snare/hats/drums/bass/other/vocals, напр. snare=-2")
     a = ap.parse_args()
     a.preset, preset = resolve_preset(a.preset)
     for k in ("keep", "max_move", "duck_db", "drum_parallel", "target_lufs", "loud"):
@@ -131,6 +133,13 @@ def main():
     print("2/4 Автосведение")
     am.LOCK_GROUPS = set() if a.full_match else set(a.keep)
     am.MAX_BALANCE_MOVE, am.DUCK_DB, am.DRUM_PARALLEL = a.max_move, a.duck_db, a.drum_parallel
+    gains = dict(preset.get("gains", {}))
+    for gpart in a.gain:
+        k, v = gpart.split("=")
+        gains[k.strip()] = gains.get(k.strip(), 0.0) + float(v)
+    am.USER_GAINS = {k: v for k, v in gains.items() if v}
+    if am.USER_GAINS:
+        print("  правки: " + ", ".join(f"{k} {v:+g} дБ" for k, v in am.USER_GAINS.items()))
     _, dec = am.automix(a.stems, ref, out, overrides)
 
     print("3/4 Мастеринг")

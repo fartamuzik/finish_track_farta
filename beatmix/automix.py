@@ -146,6 +146,8 @@ MAX_BALANCE_MOVE = 5.0   # dB a group may move relative to the rest of the beat 
 DUCK_DB = 7.0            # how much the 808/bass dips under each kick
 DRUM_PARALLEL = 0.4      # parallel (New York) compression blend on the drum bus
 KICK_SHAPER = False      # transient shaper on tracks marked as kick (off: no audible gain here)
+USER_GAINS = {}  # её правки после прослушивания, дБ: kick / snare / hats — как фейдер в FL до сведения;
+                 # drums / bass / other / vocals — сдвиг группы после выставления баланса
 DRUM_ROLE_BALANCE = False  # kick/snare/hats like the reference drums (off: copies a bright ref's hats)
 LOCK_GROUPS = set()      # groups whose level relative to the beat must stay as the producer set it
 
@@ -358,6 +360,14 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
     out_dir.mkdir(parents=True, exist_ok=True)
     tracks = load_stems(stems_dir, overrides, log)
     log("  дорожки по группам: " + "; ".join(f"{t['name']} → {t['group']}" for t in tracks))
+    applied = {}
+    if any(r in USER_GAINS for r in DRUM_ROLES):  # как будто фейдер этой партии в FL сдвинули до экспорта
+        for r, ts in drum_roles(tracks).items():
+            if USER_GAINS.get(r):
+                for t in ts:
+                    t["x"] = t["x"] * undb(USER_GAINS[r])
+                applied[r] = {"db": USER_GAINS[r], "tracks": [t["name"] for t in ts]}
+                log(f"  правка {r} {USER_GAINS[r]:+g} дБ: " + ", ".join(t["name"] for t in ts))
 
     orig = {g: sum(t["x"] for t in tracks if t["group"] == g) for g in GROUPS
             if any(t["group"] == g for t in tracks)}
@@ -446,6 +456,16 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
                 fix = np.sign(moved) * MAX_BALANCE_MOVE - moved
                 buses[g] = buses[g] * undb(fix)
                 decisions["groups"][g]["capped"] = MAX_BALANCE_MOVE
+
+    for g in buses:  # её правки по группам — поверх баланса по референсу
+        if USER_GAINS.get(g):
+            buses[g] = buses[g] * undb(USER_GAINS[g])
+            applied[g] = {"db": USER_GAINS[g]}
+            log(f"  правка {g} {USER_GAINS[g]:+g} дБ")
+    if USER_GAINS:
+        decisions["user_gains"] = applied
+        for r in set(USER_GAINS) - set(applied):
+            log(f"  правка {r}: такой партии не нашла — пропускаю")
 
     kick = [t["x"] for t in tracks if t["kick"]]
     if kick and "bass" in buses and DUCK_DB > 0:

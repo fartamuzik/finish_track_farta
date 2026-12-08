@@ -56,6 +56,8 @@ HELP = (
     "файлами — подпиши референс словом «реф» (для перебива можно «оригинал»).\n"
     "3) Нажми пресет — «КБ Биты» или «Перебив». Минут через 10–20 пришлю mp3 послушать, WAV-мастеры "
     "и коротко, что было не так.\n\n"
+    "4) Если что-то не так — просто напиши, например: «снейр тише», «бочка +1», «808 тише на 2», "
+    "«хэты чуть громче», «мелодия тише». Пересведу последний бит с этими правками.\n\n"
     "Ссылки на YouTube не подходят — нужен файл.\n"
     "«отмена» — забыть присланное, /queue — что в очереди."
 )
@@ -241,8 +243,7 @@ def fetch_parts(item, dest_dir):
             fh.write(data)
     if path.stat().st_size != size:
         raise RuntimeError(f"«{item['name']}» собрался не целиком — загрузи его ещё раз кнопкой «{BIG_BUTTON}»")
-    drop_parts(item, parts)
-    return path
+    return path  # куски остаются в чате, пока это последний бит: по ним пересводится с правками
 
 
 # ------------------------------------------------------------------ WAV больше 50 МБ — ссылкой
@@ -352,6 +353,49 @@ def preset_buttons():
     return [[{"text": name, "callback_data": f"mix|{i}"}] for i, name in enumerate(presets())]
 
 
+# ------------------------------------------------------------------ правки после прослушивания
+TWEAK_PARTS = [  # порядок важен: «хай-хэт» раньше «хай», «808» раньше чисел
+    ("snare", ("снейр", "снэр", "снеир", "снер", "малый", "малого", "клэп", "клеп", "клап", "хлоп", "snare", "clap")),
+    ("kick", ("бочк", "кик", "kick")),
+    ("hats", ("хэт", "хет", "хай-хэт", "хайхэт", "тарелк", "hat")),
+    ("bass", ("808", "бас", "саб", "bass", "sub")),
+    ("vocals", ("вокал", "голос", "vocal", "чоп")),
+    ("other", ("мелоди", "музык", "клавиш", "синт", "пэд", "пед", "гитар", "melod")),
+    ("drums", ("барабан", "ударн", "драм", "drums")),
+]
+PART_RU = {"snare": "снейр", "kick": "бочка", "hats": "хэты", "bass": "808/бас", "vocals": "вокал",
+           "other": "мелодия", "drums": "ударные"}
+QUIETER = ("тише", "убав", "ниже", "меньше", "потиш", "приглуш", "quiet")
+LOUDER = ("громче", "прибав", "выше", "больше", "погромч", "louder")
+
+
+def parse_tweaks(text):
+    """«снейр тише, бочка +1» → {"snare": -2.0, "kick": 1.0}; nothing recognised → {}."""
+    out = {}
+    for clause in re.split(r"(?<!\d),(?!\d)|[;\n]| и ", text.lower()):
+        part = next((k for k, words in TWEAK_PARTS if any(w in clause for w in words)), None)
+        if not part:
+            continue
+        rest = clause.replace("808", " ").replace("−", "-")
+        num = re.search(r"([+-]?)\s*(\d+(?:[.,]\d+)?)", rest)
+        sign = -1 if any(w in rest for w in QUIETER) else (1 if any(w in rest for w in LOUDER) else 0)
+        if num and num.group(1):
+            db = float(num.group(2).replace(",", ".")) * (-1 if num.group(1) == "-" else 1)
+        elif sign and num:
+            db = sign * float(num.group(2).replace(",", "."))
+        elif sign:
+            db = sign * (1.0 if any(w in rest for w in ("чуть", "немного", "слегка", "капельку")) else
+                         4.0 if any(w in rest for w in ("сильно", "намного", "гораздо", "очень")) else 2.0)
+        else:
+            continue
+        out[part] = round(out.get(part, 0.0) + max(-12.0, min(12.0, db)), 1)
+    return {k: v for k, v in out.items() if v}
+
+
+def fmt_gains(g):
+    return ", ".join(f"{PART_RU.get(k, k)} {v:+g} дБ".replace("-", "−") for k, v in g.items())
+
+
 def handle_message(st, msg):
     chat = msg["chat"]["id"]
     text = (msg.get("text") or msg.get("caption") or "").strip()
@@ -377,7 +421,22 @@ def handle_message(st, msg):
         return None
     items = items_of(msg)
     if not items:
-        if text:
+        tweaks = parse_tweaks(text) if text else {}
+        last = st.get("last", {}).get(str(chat))
+        if tweaks and last:
+            gains = dict(last.get("gains", {}))
+            for k, v in tweaks.items():
+                gains[k] = round(gains.get(k, 0.0) + v, 1)
+            gains = {k: v for k, v in gains.items() if v}
+            job = dict(last, gains=gains, t=int(time.time()))
+            st.setdefault("jobs", []).append(job)
+            say(chat, f"🎚 Пересвожу последний бит («{last['preset']}»): {fmt_gains(tweaks)}."
+                      + (f"\nВсего правок к первому варианту: {fmt_gains(gains)}." if gains != tweaks else "")
+                      + "\nПришлю минут через 10–20.")
+            return None  # задание уже в очереди; статус «жду дорожки» тут не нужен
+        if tweaks:
+            say(chat, "Правки применяются к последнему сведённому биту, а его у меня пока нет — пришли дорожки и референс.")
+        elif text:
             say(chat, "Пришли дорожки и референс файлами или ссылками. /help — подробнее.")
         return None
     marked_ref = any(w in low for w in REF_WORDS)
@@ -735,6 +794,8 @@ async def do_job(tr, job, idx):
     out = jd / "out"
     cmd = [sys.executable, str(BEATMIX / "run.py"), "--stems", str(stems), "--ref", str(ref),
            "--out", str(out), "--preset", job["preset"]]
+    for k, v in job.get("gains", {}).items():
+        cmd += ["--gain", f"{k}={v}"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     log(f"beatmix exit code {r.returncode}")  # подробностей в лог не пишем: репозиторий публичный
     if r.returncode != 0:
@@ -751,6 +812,8 @@ async def do_job(tr, job, idx):
     masters = sorted(out.glob("master *.wav"))
     rep = out / "report.md"
     summary = summary_from_report(rep, job["preset"])
+    if job.get("gains"):
+        summary += f"\nТвои правки: {fmt_gains(job['gains'])}"
     if masters:
         try:
             import soundfile
@@ -824,13 +887,24 @@ async def run_all():
                     break
                 continue
             job = jobs[0]
+            ok = False
             try:
                 await do_job(tr, job, 0)
+                ok = True
             except Exception as e:
                 log(f"job failed: {type(e).__name__}")
                 say(job["chat"], f"❌ Не получилось: {e}\nПришли ещё раз или напиши Claude.")
             st = load_state()
             st["jobs"] = st.get("jobs", [])[1:]
+            last = st.setdefault("last", {})
+            prev = last.get(str(job["chat"]))
+            keep, drop = (job, prev) if ok else (prev, job)
+            keep_ids = {i.get("manifest") for i in ((keep or {}).get("stems", []) + [(keep or {}).get("ref") or {}])}
+            for it in ((drop or {}).get("stems", []) + [(drop or {}).get("ref") or {}]):
+                if it.get("manifest") and it["manifest"] not in keep_ids:
+                    drop_parts(it)  # кусков, которые больше не нужны, в чате не держим
+            if ok:
+                last[str(job["chat"])] = {k: v for k, v in job.items() if k != "t"}
             save_state(st)
     finally:
         await tr.stop()
