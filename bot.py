@@ -384,8 +384,9 @@ def parse_tweaks(text):
         elif sign and num:
             db = sign * float(num.group(2).replace(",", "."))
         elif sign:
-            db = sign * (1.0 if any(w in rest for w in ("чуть", "немного", "слегка", "капельку")) else
-                         4.0 if any(w in rest for w in ("сильно", "намного", "гораздо", "очень")) else 2.0)
+            # «тише» без цифры = фейдер −3 дБ до сведения; компрессия ударных съедает часть, на слух выходит ~−2
+            db = sign * (1.5 if any(w in rest for w in ("чуть", "немного", "слегка", "капельку")) else
+                         5.0 if any(w in rest for w in ("сильно", "намного", "гораздо", "очень")) else 3.0)
         else:
             continue
         out[part] = round(out.get(part, 0.0) + max(-12.0, min(12.0, db)), 1)

@@ -366,6 +366,7 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
             if USER_GAINS.get(r):
                 for t in ts:
                     t["x"] = t["x"] * undb(USER_GAINS[r])
+                    t["user_gain_db"] = USER_GAINS[r]
                 applied[r] = {"db": USER_GAINS[r], "tracks": [t["name"] for t in ts]}
                 log(f"  правка {r} {USER_GAINS[r]:+g} дБ: " + ", ".join(t["name"] for t in ts))
 
@@ -374,6 +375,14 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
     orig_mix = sum(orig.values())
     L_orig_mix = lufs(orig_mix)
     orig_rel = {g: lufs(v) - L_orig_mix for g, v in orig.items()}
+
+    # её правки (снейр тише и т.п.) не должны «съедаться» дальше: эквалайзер по референсу и баланс групп
+    # считаются по биту БЕЗ правки, а применяются к биту с правкой
+    def untweaked(ts):
+        return sum(t["x"] * undb(-t.get("user_gain_db", 0.0)) for t in ts)
+    orig_an = {g: untweaked([t for t in tracks if t["group"] == g]) for g in orig}
+    L_an = lufs(sum(orig_an.values()))
+    rel_an = {g: lufs(v) - L_an for g, v in orig_an.items()}
 
     decisions = {"tracks": [], "groups": {}}
     # 1) per-track clean-up: high-pass everything except bass and kick
@@ -395,12 +404,13 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
         decisions["drum_roles_db"] = balance_drum_roles(tracks, ref["stems"]["drums"], L_orig_mix)
 
     buses = {g: sum(t["x"] for t in tracks if t["group"] == g) for g in orig}
+    an_buses = {g: untweaked([t for t in tracks if t["group"] == g]) for g in orig}
     rs = ref["stems"]
     for g, x in buses.items():
         d = {"before": describe(x)}
         r = rs.get(g)
         if r and r.get("present"):
-            curve = eq_curve(tonal_shape(x), r["shape"], g, cutoff_hz=ref.get("cutoff_hz"))
+            curve = eq_curve(tonal_shape(an_buses[g]), r["shape"], g, cutoff_hz=ref.get("cutoff_hz"))
             x = apply_eq(x, curve)
             d["eq_db"] = [round(float(v), 2) for v in curve]
             d["eq_moves"] = eq_moves(curve)
@@ -427,15 +437,15 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
                if g not in LOCK_GROUPS and rs.get(g, {}).get("present")}
     anchors = [g for g in buses if g in LOCK_GROUPS and rs.get(g, {}).get("present")]
     if anchors:
-        offset = float(np.mean([orig_rel[g] - rs[g]["rel"] for g in anchors]))
+        offset = float(np.mean([rel_an[g] - rs[g]["rel"] for g in anchors]))
     elif targets:
         # no anchor: keep the beat's overall level, i.e. average move of the targeted groups is 0
-        offset = float(np.mean([orig_rel[g] - targets[g] for g in targets]))
+        offset = float(np.mean([rel_an[g] - targets[g] for g in targets]))
     else:
         offset = 0.0
     for g, d in decisions["groups"].items():
         if g in targets:
-            final = L_orig_mix + targets[g] + offset
+            final = L_an + targets[g] + offset
         else:
             final = lufs(orig[g])
             d["note"] = ("громкость оставлена как у тебя (по твоему выбору)" if d.get("locked") else
@@ -449,7 +459,7 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
         for g in buses:
             if g in LOCK_GROUPS:
                 continue
-            moved = lufs(buses[g]) - L_now - orig_rel[g]
+            moved = lufs(buses[g]) - L_now - rel_an[g]
             if it == 0:
                 decisions["groups"][g]["needed_change_db"] = round(float(moved), 1)
             if abs(moved) > MAX_BALANCE_MOVE + 0.2:
