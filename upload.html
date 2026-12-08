@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Большой файл</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  body { font-family: -apple-system, Roboto, "Segoe UI", sans-serif; margin: 0; padding: 20px;
+         background: var(--tg-theme-bg-color, #fff); color: var(--tg-theme-text-color, #000); }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p { color: var(--tg-theme-hint-color, #888); font-size: 14px; margin: 0 0 16px; line-height: 1.4; }
+  .btn { display: block; width: 100%; box-sizing: border-box; padding: 14px; border: 0; border-radius: 10px;
+         font-size: 16px; text-align: center; margin: 0 0 12px; cursor: pointer;
+         background: var(--tg-theme-button-color, #2481cc); color: var(--tg-theme-button-text-color, #fff); }
+  .btn:disabled { opacity: .45; }
+  #file { display: none; }
+  #name { font-weight: 600; margin: 0 0 12px; word-break: break-all; }
+  label.chk { display: flex; gap: 10px; align-items: center; margin: 0 0 16px; font-size: 15px; }
+  label.chk input { width: 20px; height: 20px; }
+  .bar { height: 10px; background: var(--tg-theme-secondary-bg-color, #eee); border-radius: 5px; overflow: hidden; margin: 8px 0; }
+  .bar div { height: 100%; width: 0; background: var(--tg-theme-button-color, #2481cc); transition: width .3s; }
+  #st { font-size: 14px; min-height: 40px; line-height: 1.4; }
+  .err { color: #d33; }
+</style>
+</head>
+<body>
+<h1>📦 Большой файл</h1>
+<p>Архив с дорожками (zip, rar, 7z) или референс — любого размера. Файл уходит частями по 19 МБ.
+   Пока грузится, не закрывай это окно и не гаси экран.</p>
+<label class="btn" for="file" id="pick">Выбрать файл</label>
+<input type="file" id="file">
+<div id="name"></div>
+<label class="chk"><input type="checkbox" id="ref"> Это референс (или оригинал для перебива)</label>
+<button class="btn" id="go" disabled>Загрузить</button>
+<div class="bar"><div id="bar"></div></div>
+<div id="st"></div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+const T = new URLSearchParams(location.search).get("t") || "";
+const PART = 19 * 1024 * 1024;  // Telegram отдаёт боту файлы до 20 МБ
+const OK_EXT = [".zip", ".rar", ".7z", ".wav", ".mp3", ".flac", ".aif", ".aiff", ".ogg", ".m4a"];
+const $ = id => document.getElementById(id);
+const mb = n => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + " МБ";
+let file = null, parts = [];  // parts — уже загруженные куски этого файла (чтобы после обрыва продолжить, а не начинать заново)
+
+function status(text, err) { $("st").textContent = text; $("st").className = err ? "err" : ""; }
+
+$("file").onchange = () => {
+  const f = $("file").files[0];
+  if (!f) return;
+  if (!file || f.name !== file.name || f.size !== file.size) parts = [];
+  file = f;
+  $("name").textContent = f.name + " — " + mb(f.size);
+  const ext = (f.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
+  if (!OK_EXT.includes(ext)) { status("Нужен архив (zip, rar, 7z) или аудио (wav, mp3, flac…)", true); $("go").disabled = true; return; }
+  $("ref").checked = /реф|ref|оригинал|original/i.test(f.name);
+  $("go").disabled = false;
+  status("");
+};
+
+function send(blob, name, onprog) {  // один кусок → воркер → документ от бота в чат
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "part?t=" + encodeURIComponent(T) + "&name=" + encodeURIComponent(name));
+    if (onprog) x.upload.onprogress = e => onprog(e.loaded);
+    x.onload = () => {
+      let r = {};
+      try { r = JSON.parse(x.responseText); } catch (e) { /* не JSON */ }
+      if (r.ok && r.fid) resolve(r);
+      else reject(Object.assign(new Error(r.error || ("ошибка " + x.status)), { retry: r.retry_after, fatal: x.status === 403 }));
+    };
+    x.onerror = () => reject(new Error("нет связи"));
+    x.send(blob);
+  });
+}
+
+async function sendRetry(blob, name, onprog) {
+  for (let a = 1; ; a++) {
+    try { return await send(blob, name, onprog); }
+    catch (e) {
+      if (e.fatal || a >= 6) throw e;
+      status("Связь оборвалась (" + e.message + "), повторяю…", true);
+      await new Promise(r => setTimeout(r, 1000 * Math.max(e.retry || 0, 3 * a)));
+    }
+  }
+}
+
+$("go").onclick = async () => {
+  if (!file) return;
+  if (!T || !tg || !tg.initDataUnsafe) { status("Открой эту страницу кнопкой «📦 Большой файл» в боте", true); return; }
+  $("go").disabled = true; $("pick").style.display = "none"; $("ref").disabled = true;
+  if (tg.enableClosingConfirmation) tg.enableClosingConfirmation();
+  const n = Math.ceil(file.size / PART), t0 = Date.now(), start = parts.length * PART;
+  try {
+    for (let i = parts.length; i < n; i++) {
+      const blob = file.slice(i * PART, Math.min(file.size, (i + 1) * PART));
+      const r = await sendRetry(blob, file.name.slice(0, 100) + ".part" + String(i + 1).padStart(3, "0"), loaded => {
+        const done = i * PART + loaded, speed = (done - start) / Math.max(1, (Date.now() - t0) / 1000);
+        $("bar").style.width = (100 * done / file.size).toFixed(1) + "%";
+        const left = speed > 0 ? Math.ceil((file.size - done) / speed / 60) : "?";
+        status("Загружаю: " + mb(done) + " из " + mb(file.size) + " · осталось ~" + left + " мин");
+      });
+      parts.push([r.mid, r.fid]);
+    }
+    status("Почти готово…");
+    const manifest = new Blob([JSON.stringify({ name: file.name, size: file.size, parts })], { type: "application/json" });
+    const m = await sendRetry(manifest, "manifest.json");
+    if (tg.disableClosingConfirmation) tg.disableClosingConfirmation();
+    $("bar").style.width = "100%";
+    status("Готово! Передаю боту…");
+    tg.sendData(JSON.stringify({ v: 1, n: file.name.slice(0, 150), s: file.size, r: $("ref").checked ? 1 : 0, f: m.fid, m: m.mid }));
+  } catch (e) {
+    if (tg.disableClosingConfirmation) tg.disableClosingConfirmation();
+    status("Не получилось: " + e.message + ". Нажми «Загрузить» ещё раз — продолжу с того же места.", true);
+    $("go").disabled = false; $("pick").style.display = ""; $("ref").disabled = false;
+  }
+};
+</script>
+</body>
+</html>

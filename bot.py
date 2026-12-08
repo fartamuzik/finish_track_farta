@@ -33,6 +33,8 @@ API = os.environ.get("TG_API", "https://api.telegram.org").rstrip("/")
 ALLOWED = [re.sub(r"^(https?://)?(t\.me/)?@?", "", x.strip()).lower()
            for x in os.environ.get("TG_ALLOWED", "").replace(";", ",").replace(" ", ",").split(",") if x.strip()]
 MTPROTO = bool(os.environ.get("TG_API_ID", "").strip() and os.environ.get("TG_API_HASH", "").strip())
+UPLOAD_URL = os.environ.get("UPLOAD_URL", "").strip()  # страница загрузки больших файлов на Cloudflare-воркере
+BIG_BUTTON = "📦 Большой файл"
 ARCHIVE_EXT = (".zip", ".rar", ".7z")
 AUDIO_EXT = (".wav", ".mp3", ".flac", ".aif", ".aiff", ".ogg", ".m4a")
 REF_WORDS = ("реф", "ref", "оригинал", "original")
@@ -45,7 +47,11 @@ UA = {"User-Agent": "Mozilla/5.0 (beat-mix-bot)"}
 HELP = (
     "Привет! Я свожу и мастерю биты.\n\n"
     "1) Пришли дорожки: архивом (zip/rar/7z — выгрузка FL «Split mixer tracks») или отдельными файлами. "
-    "Большой архив — ссылкой на Яндекс Диск или Google Drive (доступ «всем, у кого есть ссылка»).\n"
+    + ("Архив любого размера (до 2 ГБ) можно кидать прямо сюда, как файл. Ссылка на Яндекс Диск или "
+       "Google Drive тоже подходит.\n" if MTPROTO else
+       f"Архив больше 20 МБ — кнопкой «{BIG_BUTTON}» внизу экрана (выбираешь файл, он загружается частями) "
+       "или ссылкой на Яндекс Диск / Google Drive (доступ «всем, у кого есть ссылка»).\n" if UPLOAD_URL else
+       "Архив больше 20 МБ — ссылкой на Яндекс Диск или Google Drive (доступ «всем, у кого есть ссылка»).\n") +
     "2) Пришли референс одним аудиофайлом (или ссылкой с подписью «реф»). Если дорожки идут отдельными "
     "файлами — подпиши референс словом «реф» (для перебива можно «оригинал»).\n"
     "3) Нажми пресет — «КБ Биты» или «Перебив». Минут через 10–20 пришлю mp3 послушать, WAV-мастеры "
@@ -102,10 +108,12 @@ def tg_upload(method, chat, field, path, caption=""):
         raise RuntimeError(f"{method}: {res.get('description')}")
 
 
-def say(chat, text, buttons=None, reply_to=None):
+def say(chat, text, buttons=None, reply_to=None, keyboard=None):
     p = {"chat_id": chat, "text": text[:4000]}
     if buttons:
         p["reply_markup"] = {"inline_keyboard": buttons}
+    elif keyboard:
+        p["reply_markup"] = keyboard
     if reply_to:
         p["reply_to_message_id"] = reply_to
         p["allow_sending_without_reply"] = True
@@ -150,6 +158,77 @@ def presets():
     return list(json.loads((BEATMIX / "presets.json").read_text(encoding="utf-8")))
 
 
+# ------------------------------------------------------------------ кнопка «📦 Большой файл»
+# Без ключей my.telegram.org Telegram отдаёт боту файлы только до 20 МБ. Поэтому большой файл грузится
+# через мини-приложение (upload.html, его отдаёт Cloudflare-воркер): страница режет файл на куски по 19 МБ,
+# воркер шлёт каждый кусок в этот же чат документом от бота, в конце — manifest.json со списком кусков,
+# и страница передаёт боту (sendData) имя, размер и manifest. Бот скачивает куски, склеивает и удаляет их из чата.
+
+def upload_link(chat):
+    import hashlib
+    import hmac
+    sig = hmac.new(TOKEN.encode(), f"upload:{chat}".encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{UPLOAD_URL}?t={chat}.{sig}"
+
+
+def upload_keyboard(chat):
+    return {"keyboard": [[{"text": BIG_BUTTON, "web_app": {"url": upload_link(chat)}}]],
+            "resize_keyboard": True, "is_persistent": True}
+
+
+def offer_upload_button(st, chat, text=None):
+    """Show the «📦 Большой файл» button under the input field (once per chat, or again on request)."""
+    if not UPLOAD_URL:
+        return False
+    say(chat, text or f"Внизу появилась кнопка «{BIG_BUTTON}» — через неё можно прислать архив больше 20 МБ.",
+        keyboard=upload_keyboard(chat))
+    st.setdefault("kb", {})[str(chat)] = UPLOAD_URL
+    return True
+
+
+def parts_of(item):
+    """Manifest of a «📦 Большой файл» upload: [[message_id, file_id], ...] and the total size."""
+    info = tg("getFile", {"file_id": item["manifest"]})
+    with urllib.request.urlopen(urllib.request.Request(f"{API}/file/bot{TOKEN}/{info['file_path']}", headers=UA),
+                                timeout=120) as r:
+        man = json.loads(r.read().decode("utf-8"))
+    return man["parts"], int(man["size"])
+
+
+def drop_parts(item, parts=None):
+    """Delete the pieces of a big upload from the chat (they are only needed until the bot downloads them)."""
+    try:
+        parts = parts if parts is not None else parts_of(item)[0]
+        mids = [int(m) for m, _ in parts] + [item["manifest_mid"]]
+        for i in range(0, len(mids), 100):
+            tg("deleteMessages", {"chat_id": item["chat"], "message_ids": mids[i:i + 100]})
+    except Exception as e:  # не удалились — не страшно, просто останутся в чате
+        log(f"drop parts: {type(e).__name__}")
+
+
+def fetch_parts(item, dest_dir):
+    parts, size = parts_of(item)
+    path = Path(dest_dir) / re.sub(r'[\\/:*?"<>|]', "_", item["name"])
+    with open(path, "wb") as fh:
+        for _mid, fid in parts:
+            for attempt in range(4):
+                try:
+                    info = tg("getFile", {"file_id": fid})
+                    with urllib.request.urlopen(urllib.request.Request(
+                            f"{API}/file/bot{TOKEN}/{info['file_path']}", headers=UA), timeout=300) as r:
+                        data = r.read()  # кусок до 19 МБ
+                    break
+                except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+                    if attempt == 3:
+                        raise
+                    time.sleep(3 * (attempt + 1))
+            fh.write(data)
+    if path.stat().st_size != size:
+        raise RuntimeError(f"«{item['name']}» собрался не целиком — загрузи его ещё раз кнопкой «{BIG_BUTTON}»")
+    drop_parts(item, parts)
+    return path
+
+
 def is_allowed(user):
     if not ALLOWED:
         return True
@@ -161,6 +240,18 @@ def is_allowed(user):
 def items_of(msg):
     """Files or links in a message → list of items {kind, name, size, msg, file_id|url}."""
     out = []
+    wad = msg.get("web_app_data")
+    if wad:  # большой файл, загруженный кнопкой «📦 Большой файл»
+        try:
+            d = json.loads(wad.get("data") or "{}")
+            name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(d["n"]))[:150] or "upload.bin"
+            ext = Path(name).suffix.lower()
+            kind = "archive" if ext in ARCHIVE_EXT else ("audio" if ext in AUDIO_EXT else "other")
+            out.append({"kind": kind, "name": name, "size": int(d["s"]), "msg": msg["message_id"],
+                        "manifest": str(d["f"]), "manifest_mid": int(d["m"]), "chat": msg["chat"]["id"],
+                        "ref": bool(d.get("r"))})
+        except (ValueError, KeyError, TypeError):
+            out.append({"kind": "other", "name": "данные из кнопки"})
     for key in ("document", "audio"):
         f = msg.get(key)
         if f:
@@ -206,8 +297,14 @@ def handle_message(st, msg):
     p = st.setdefault("pending", {})
     if low in ("/start", "/help", "помощь"):
         say(chat, HELP)
+        offer_upload_button(st, chat, f"Кнопка «{BIG_BUTTON}» — внизу экрана.")
         return None
+    if UPLOAD_URL and st.get("kb", {}).get(str(chat)) != UPLOAD_URL:
+        offer_upload_button(st, chat)
     if low in ("отмена", "/cancel"):
+        for it in p.get("stems", []) + [p.get("ref") or {}]:
+            if it.get("manifest"):
+                drop_parts(it)
         st["pending"] = {}
         say(chat, "Ок, забыла присланное. Можно начинать заново.")
         return None
@@ -229,13 +326,23 @@ def handle_message(st, msg):
             continue
         if it["kind"] == "other":
             say(chat, f"«{it['name']}» — не аудио и не архив, пропускаю.", reply_to=msg["message_id"])
+            if it.get("manifest"):
+                drop_parts(it)
             continue
         if it.get("file_id") and it["size"] > BOTAPI_DOWNLOAD and not MTPROTO:
-            say(chat, f"«{it['name']}» больше 20 МБ — так Telegram боту не отдаёт. Загрузи на Яндекс Диск "
-                      "или Google Drive и пришли ссылку.", reply_to=msg["message_id"])
+            if UPLOAD_URL:
+                say(chat, f"«{it['name']}» больше 20 МБ — так Telegram боту не отдаёт. Нажми «{BIG_BUTTON}» "
+                          "внизу экрана и выбери этот же файл (или пришли ссылку на Яндекс Диск / Google Drive).",
+                    keyboard=upload_keyboard(chat))
+            else:
+                say(chat, f"«{it['name']}» больше 20 МБ — так Telegram боту не отдаёт. Загрузи на Яндекс Диск "
+                          "или Google Drive и пришли ссылку.", reply_to=msg["message_id"])
             continue
-        is_ref = marked_ref or any(w in it["name"].lower() for w in REF_WORDS)
+        is_ref = marked_ref or it.get("ref") or any(w in it["name"].lower() for w in REF_WORDS)
         if it["kind"] in ("archive", "link") and not is_ref:
+            for s in p.get("stems", []):
+                if s["kind"] == "archive" and s.get("manifest"):
+                    drop_parts(s)  # прислали новый архив вместо старого — куски старого из чата убираем
             p["stems"] = [s for s in p.get("stems", []) if s["kind"] not in ("archive", "link")] + [it]
         elif is_ref:
             p["ref"] = it
@@ -371,18 +478,33 @@ def download_link(url, dest_dir):
 
 
 class Transport:
-    """How files get in and out: MTProto (big files) when TG_API_ID is set, else the Bot API."""
+    """How files get in and out.
+
+    Everything up to 20 MB in / 50 MB out goes through the ordinary Bot API. Only a bigger file opens
+    an MTProto connection (Telethon, needs TG_API_ID/TG_API_HASH from my.telegram.org) — up to 2 GB
+    each way. The connection is opened lazily, so ordinary jobs never log in through MTProto.
+    """
 
     def __init__(self):
         self.client = None
 
-    async def start(self):
-        if MTPROTO:
+    async def mtproto(self):
+        if self.client is not None:
+            return self.client
+        if not MTPROTO:
+            return None
+        try:
             from telethon import TelegramClient
             from telethon.sessions import StringSession
-            self.client = TelegramClient(StringSession(), int(os.environ["TG_API_ID"]),
-                                         os.environ["TG_API_HASH"].strip())
-            await self.client.start(bot_token=TOKEN)
+            client = TelegramClient(StringSession(), int(os.environ["TG_API_ID"].strip()),
+                                    os.environ["TG_API_HASH"].strip())
+            await client.start(bot_token=TOKEN)
+        except Exception as e:
+            log(f"mtproto login failed: {type(e).__name__}")  # без подробностей: лог публичный
+            raise RuntimeError("не получилось подключиться к Telegram для больших файлов — проверь секреты "
+                               "TG_API_ID и TG_API_HASH (цифры и код с my.telegram.org)") from None
+        self.client = client
+        return client
 
     async def stop(self):
         if self.client:
@@ -391,29 +513,45 @@ class Transport:
     async def fetch(self, item, dest_dir):
         if item["kind"] == "link":
             return download_link(item["url"], dest_dir)
-        if self.client:
-            from telethon.tl.functions.messages import GetMessagesRequest
-            from telethon.tl.types import InputMessageID
-            res = await self.client(GetMessagesRequest(id=[InputMessageID(item["msg"])]))
-            msgs = [m for m in res.messages if getattr(m, "media", None)]
-            if not msgs:
-                raise RuntimeError(f"не нашла файл «{item['name']}» — пришли заново")
-            return Path(await self.client.download_media(msgs[0], file=str(Path(dest_dir) / item["name"])))
-        info = tg("getFile", {"file_id": item["file_id"]})
-        return _stream(f"{API}/file/bot{TOKEN}/{info['file_path']}", dest_dir, item["name"])
+        if item.get("manifest"):
+            return fetch_parts(item, dest_dir)
+        if item.get("size", 0) <= BOTAPI_DOWNLOAD:
+            info = tg("getFile", {"file_id": item["file_id"]})
+            return _stream(f"{API}/file/bot{TOKEN}/{info['file_path']}", dest_dir, item["name"])
+        client = await self.mtproto()
+        if client is None:
+            raise RuntimeError(f"«{item['name']}» больше 20 МБ — пришли его ссылкой на Яндекс Диск или Google Drive")
+        from telethon.tl.functions.messages import GetMessagesRequest
+        from telethon.tl.types import InputMessageID
+        res = await client(GetMessagesRequest(id=[InputMessageID(item["msg"])]))
+        msgs = [m for m in res.messages if getattr(m, "media", None)]
+        if not msgs:
+            raise RuntimeError(f"не нашла файл «{item['name']}» — пришли заново")
+        t0 = time.time()
+        got = await client.download_media(msgs[0], file=str(Path(dest_dir) / item["name"]))
+        if not got:
+            raise RuntimeError(f"«{item['name']}» не скачался — пришли заново")
+        got = Path(got)
+        log(f"mtproto download: {got.stat().st_size // 2**20} MB in {time.time() - t0:.0f} s")
+        return got
 
     async def send(self, chat, path, caption="", audio=False):
         path = Path(path)
-        if self.client:
-            try:
-                await self.client.send_file(chat, str(path), caption=caption, force_document=not audio)
-                return
-            except Exception as e:  # например, бот ещё «не знает» чат в этой сессии — тогда через Bot API
-                log(f"mtproto send: {type(e).__name__}")
-        if path.stat().st_size > BOTAPI_UPLOAD:
+        if path.stat().st_size <= BOTAPI_UPLOAD:
+            tg_upload("sendAudio" if audio else "sendDocument", chat, "audio" if audio else "document",
+                      path, caption)
+            return
+        try:
+            client = await self.mtproto()
+        except RuntimeError:
+            client = None
+        if client is None:
             raise RuntimeError("too big")
-        tg_upload("sendAudio" if audio else "sendDocument", chat, "audio" if audio else "document",
-                  path, caption)
+        try:
+            await client.send_file(chat, str(path), caption=caption, force_document=not audio)
+        except Exception as e:
+            log(f"mtproto send failed: {type(e).__name__}")
+            raise RuntimeError("too big") from None
 
 
 # ------------------------------------------------------------------ сведение
@@ -498,7 +636,9 @@ async def do_job(tr, job, idx):
         shutil.rmtree(jd)
     raw, stems = jd / "raw", jd / "stems"
     raw.mkdir(parents=True)
-    say(chat, f"⏳ Скачиваю дорожки и референс… («{job['preset']}»)")
+    big = sum(s.get("size", 0) for s in job["stems"] + [job["ref"]] if s.get("file_id") or s.get("manifest"))
+    say(chat, f"⏳ Скачиваю дорожки и референс… («{job['preset']}»)" +
+        (f" — {big / 2**20:.0f} МБ, это займёт пару минут" if big > BOTAPI_DOWNLOAD else ""))
     for i, s in enumerate(job["stems"]):
         d = raw / f"s{i}"
         d.mkdir()
@@ -533,27 +673,23 @@ async def do_job(tr, job, idx):
     for w in masters:
         a = ffmpeg(w, out / (w.stem + ".mp3"), "-b:a", "320k")
         await tr.send(chat, a, f"{w.stem} — послушать", audio=True)
-    if tr.client:  # большие файлы можно — одним архивом
-        z = jd / f"Мастеры WAV - {job['preset']}.zip"
-        with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
-            for w in masters + [out / "premaster.wav"]:
-                zf.write(w, w.name)
-            zf.write(rep, "report.md")
-        await tr.send(chat, z, "WAV-мастеры, сведение без мастеринга и полный отчёт")
-    else:  # Bot API: до 50 МБ на файл — WAV, а если не влезает, то FLAC (без потерь, в ~2 раза меньше)
-        for w in masters:
-            f = w if w.stat().st_size <= BOTAPI_UPLOAD else ffmpeg(w, out / (w.stem + ".flac"))
+    # WAV до 50 МБ — обычным путём; больше — через MTProto (если есть ключи my.telegram.org),
+    # а если и так не вышло — FLAC (без потерь, в ~2 раза меньше)
+    for w in masters:
+        try:
+            await tr.send(chat, w, f"{w.name} — для FL / выгрузки")
+        except RuntimeError:
+            f = ffmpeg(w, out / (w.stem + ".flac"))
             try:
-                await tr.send(chat, f, f"{f.name} — для FL / выгрузки")
+                await tr.send(chat, f, f"{f.name} — для FL / выгрузки (FLAC без потерь: WAV не пролез)")
             except RuntimeError:
-                say(chat, f"«{w.name}» не влезает в 50 МБ даже во FLAC — пришлю, когда подключим коды my.telegram.org.")
-        await tr.send(chat, rep, "полный отчёт")
+                say(chat, f"«{w.name}» не влезает в 50 МБ даже во FLAC — нужны ключи my.telegram.org.")
+    await tr.send(chat, rep, "полный отчёт")
     shutil.rmtree(jd, ignore_errors=True)
 
 
 async def run_all():
     tr = Transport()
-    await tr.start()
     t0 = time.time()
     try:
         while time.time() - t0 < TIME_BUDGET:
