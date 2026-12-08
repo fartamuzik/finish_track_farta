@@ -1,7 +1,8 @@
 name = "mix-bot-trigger"
 main = "worker.js"
 compatibility_date = "2025-06-01"
-keep_vars = true
+keep_vars = true          # TG_TOKEN, GH_TOKEN, GH_REPO заданы в Cloudflare — деплой их не трогает
+workers_dev = true        # адрес mix-bot-trigger.kvyc2kgj4p.workers.dev
 
 [triggers]
 crons = ["* * * * *"]

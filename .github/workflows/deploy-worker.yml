@@ -1,0 +1,41 @@
+# Код воркера (worker.js) сам уезжает в Cloudflare при каждом изменении в main.
+# Нужен секрет репозитория CLOUDFLARE_API_TOKEN (Cloudflare → My Profile → API Tokens → шаблон «Edit Cloudflare Workers»).
+# Переменные воркера (TG_TOKEN, GH_TOKEN, GH_REPO) живут в Cloudflare и при деплое не трогаются (keep_vars).
+name: deploy-worker
+
+on:
+  push:
+    branches: [main]
+    paths: [worker.js, wrangler.toml, .github/workflows/deploy-worker.yml]
+  workflow_dispatch:
+
+concurrency: deploy-worker
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Есть ли ключ Cloudflare
+        env:
+          T: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$T" ]; then
+            echo "::warning::Нет секрета CLOUDFLARE_API_TOKEN — воркер не обновлён"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Деплой в Cloudflare
+        if: env.SKIP != '1'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+
+      - name: Проверка, что воркер отвечает новым кодом
+        if: env.SKIP != '1'
+        run: |
+          sleep 10
+          code=$(curl -s -o /dev/null -w "%{http_code}" https://mix-bot-trigger.kvyc2kgj4p.workers.dev/get)
+          echo "/get → $code"
+          test "$code" = "403"

@@ -50,3 +50,6 @@ GitHub → репозиторий **finish_track_farta** → Settings → Secret
 - `state.json` — очередь и что уже прислано (зашифровано токеном бота: репозиторий публичный)
 
 В логах GitHub Actions названия треков и файлы не печатаются; сами дорожки и мастеры в репозитории не хранятся.
+
+### Обновление воркера
+Воркер обновляется сам: любое изменение `worker.js` / `wrangler.toml` в main → workflow `deploy-worker` → Cloudflare (через секрет репозитория `CLOUDFLARE_API_TOKEN`, шаблон токена «Edit Cloudflare Workers»). Вставлять код в дашборде руками больше не нужно.
