@@ -148,6 +148,7 @@ DRUM_PARALLEL = 0.4      # parallel (New York) compression blend on the drum bus
 KICK_SHAPER = False      # transient shaper on tracks marked as kick (off: no audible gain here)
 USER_GAINS = {}  # её правки после прослушивания, дБ: kick / snare / hats — как фейдер в FL до сведения;
                  # drums / bass / other / vocals — сдвиг группы после выставления баланса
+EXPORT_TRACKS = False  # «пришли дорожки»: каждая дорожка с той же обработкой, без мастеринга
 DRUM_ROLE_BALANCE = False  # kick/snare/hats like the reference drums (off: copies a bright ref's hats)
 LOCK_GROUPS = set()      # groups whose level relative to the beat must stay as the producer set it
 
@@ -355,6 +356,59 @@ def mono_low(x, fc=120.0):
     return np.vstack([m + s, m - s]).astype(np.float32)
 
 
+def _envelope(x, block):
+    e = np.mean(x.astype(np.float64) ** 2, axis=0)
+    nb = int(np.ceil(len(e) / block))
+    e = np.pad(e, (0, nb * block - len(e)))
+    return e.reshape(nb, block).mean(axis=1)
+
+
+def export_tracks(tracks, buses, linear, norm, span, mono, out, log=print):
+    """Each track with the same processing as in the mix, no mastering; the tracks add up to premaster.wav.
+
+    Linear steps of the group (EQ, stereo width, mono lows) are applied to every track exactly; the rest
+    (bus compression, parallel compression, 808 ducking, levels) acts on the whole group as a gain that
+    changes in time — that gain is measured on the group and applied to each of its tracks."""
+    out.mkdir(parents=True, exist_ok=True)
+    a, b = span
+    block = int(0.005 * SR)
+
+    def lin(x, g):
+        p = linear.get(g, {})
+        if "eq" in p:
+            x = apply_eq(x, p["eq"])
+        if "width" in p:
+            x = set_width(x, p["width"])
+        return x
+
+    report = {}
+    for g in buses:
+        ts = [t for t in tracks if t["group"] == g]
+        if not ts:
+            continue
+        lin_bus = sum(lin(t["x"], g) for t in ts)[:, a:b]
+        y_bus = buses[g] * norm
+        if mono:
+            lin_bus, y_bus = mono_low(lin_bus), mono_low(y_bus)
+        e_in, e_out = _envelope(lin_bus, block), _envelope(y_bus, block)
+        floor = 1e-12 + 1e-6 * float(e_in.max())
+        gain = np.sqrt((e_out + floor * 1e-2) / (e_in + floor))
+        gain = np.interp(np.arange(lin_bus.shape[1]), np.arange(len(gain)) * block + block / 2, gain)
+        total = np.zeros_like(y_bus)
+        for t in ts:
+            y = lin(t["x"], g)[:, a:b]
+            if mono:
+                y = mono_low(y)
+            y = (y * gain[None, :]).astype(np.float32)
+            total += y
+            save(out / (t["name"].rsplit(".", 1)[0] + ".wav"), y)
+        err = float(db(np.sqrt(np.mean((total - y_bus) ** 2)) + 1e-12) - db(np.sqrt(np.mean(y_bus ** 2)) + 1e-12))
+        report[g] = {"tracks": len(ts), "error_db": round(err, 1)}
+    log("  дорожки по отдельности: " + ", ".join(f"{g} {v['tracks']} шт. (расхождение {v['error_db']} дБ)"
+                                                 for g, v in report.items()))
+    return report
+
+
 def automix(stems_dir, ref, out_dir, overrides=None, log=print):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -406,11 +460,13 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
     buses = {g: sum(t["x"] for t in tracks if t["group"] == g) for g in orig}
     an_buses = {g: untweaked([t for t in tracks if t["group"] == g]) for g in orig}
     rs = ref["stems"]
+    linear = {}  # линейная часть обработки группы (эквалайзер, ширина) — для выгрузки по дорожкам
     for g, x in buses.items():
         d = {"before": describe(x)}
         r = rs.get(g)
         if r and r.get("present"):
             curve = eq_curve(tonal_shape(an_buses[g]), r["shape"], g, cutoff_hz=ref.get("cutoff_hz"))
+            linear[g] = {"eq": curve}
             x = apply_eq(x, curve)
             d["eq_db"] = [round(float(v), 2) for v in curve]
             d["eq_moves"] = eq_moves(curve)
@@ -423,6 +479,7 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
                 if np.isfinite(wdiff) and abs(wdiff) > 3 and stereo_width(x) > -25:
                     sg = float(np.clip(wdiff * 0.5, -6, 4))
                     x = set_width(x, sg)
+                    linear[g]["width"] = sg
                     d["side_gain_db"] = round(sg, 1)
             if g in LOCK_GROUPS:
                 d["locked"] = True
@@ -509,6 +566,9 @@ def automix(stems_dir, ref, out_dir, overrides=None, log=print):
         d["rel_before"] = round(orig_rel[g], 1)
         d["rel_after"] = round(lufs(x) - L_mix, 1)
         d["balance_change_db"] = round(d["rel_after"] - d["rel_before"], 1)
+    if EXPORT_TRACKS:
+        decisions["tracks_export"] = export_tracks(tracks, buses, linear, norm, (a, b),
+                                                   "mono_below_hz" in decisions, out_dir / "tracks", log)
     decisions["premaster"] = describe(mix)
     decisions["original_mix"] = describe(orig_mix * (undb(-6) / np.max(np.abs(orig_mix))))
     with open(out_dir / "mix_decisions.json", "w") as f:

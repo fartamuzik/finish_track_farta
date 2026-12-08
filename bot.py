@@ -57,7 +57,9 @@ HELP = (
     "3) Нажми пресет — «КБ Биты» или «Перебив». Минут через 10–20 пришлю mp3 послушать, WAV-мастеры "
     "и коротко, что было не так.\n\n"
     "4) Если что-то не так — просто напиши, например: «снейр тише», «бочка +1», «808 тише на 2», "
-    "«хэты чуть громче», «мелодия тише». Пересведу последний бит с этими правками.\n\n"
+    "«хэты чуть громче», «мелодия тише». Пересведу последний бит с этими правками.\n"
+    "5) Понравилось — напиши «дорожки»: пришлю этот бит по дорожкам с той же обработкой, без мастеринга "
+    "(трекаут для артиста).\n\n"
     "Ссылки на YouTube не подходят — нужен файл.\n"
     "«отмена» — забыть присланное, /queue — что в очереди."
 )
@@ -363,6 +365,7 @@ TWEAK_PARTS = [  # порядок важен: «хай-хэт» раньше «�
     ("other", ("мелоди", "музык", "клавиш", "синт", "пэд", "пед", "гитар", "melod")),
     ("drums", ("барабан", "ударн", "драм", "drums")),
 ]
+TRACKS_WORDS = ("дорожк", "трекаут", "трек-аут", "trackout", "стем", "stems", "раздельн")
 PART_RU = {"snare": "снейр", "kick": "бочка", "hats": "хэты", "bass": "808/бас", "vocals": "вокал",
            "other": "мелодия", "drums": "ударные"}
 QUIETER = ("тише", "убав", "ниже", "меньше", "потиш", "приглуш", "quiet")
@@ -423,7 +426,25 @@ def handle_message(st, msg):
     items = items_of(msg)
     if not items:
         tweaks = parse_tweaks(text) if text else {}
+        want_tracks = (any(w in low for w in TRACKS_WORDS)  # «сейчас пришлю дорожки» — это не просьба
+                       and not any(w in low for w in ("пришлю", "скину", "отправлю", "кидаю", "закину", "загружу")))
         last = st.get("last", {}).get(str(chat))
+        if want_tracks and last:
+            gains = dict(last.get("gains", {}))
+            for k, v in tweaks.items():
+                gains[k] = round(gains.get(k, 0.0) + v, 1)
+            gains = {k: v for k, v in gains.items() if v}
+            st.setdefault("jobs", []).append(dict(last, gains=gains, t=int(time.time()), export=True,
+                                                  send_masters=bool(tweaks)))
+            say(chat, f"📦 Готовлю последний бит («{last['preset']}») по дорожкам — каждая с той же обработкой, "
+                      "без мастеринга, WAV 24 бит, одним архивом."
+                      + (f"\nС правками: {fmt_gains(gains)}." if gains else "")
+                      + ("\nМастеры с новыми правками тоже пришлю." if tweaks else "")
+                      + "\nМинут через 10–20.")
+            return None
+        if want_tracks:
+            say(chat, "Дорожки готовлю для последнего сведённого бита, а его у меня пока нет — пришли дорожки и референс.")
+            return None
         if tweaks and last:
             gains = dict(last.get("gains", {}))
             for k, v in tweaks.items():
@@ -762,6 +783,55 @@ def ffmpeg(src, dest, *args):
     return dest
 
 
+LINK_MAX = 23 * PIECE  # одна ссылка — до 23 кусков: у бесплатного воркера лимит 50 запросов на скачивание
+
+
+async def send_tracks(chat, job, out, jd):
+    """«дорожки»: every track of the beat, processed as in the mix, no mastering — zip (or several)."""
+    wavs = sorted((out / "tracks").glob("*.wav"))
+    if not wavs:
+        say(chat, "Дорожки не получились — напиши Claude.")
+        return
+    base = re.sub(r'[\\/:*?"<>|]', "_", Path(job["stems"][0]["name"]).stem)[:60] or "бит"
+    # сжатый размер каждой дорожки (тишина в дорожках жмётся почти в ноль), потом раскладываем по архивам
+    sizes = {}
+    for w in wavs:
+        tmp = jd / "_one.zip"
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            zf.write(w, w.name)
+        sizes[w] = tmp.stat().st_size
+        tmp.unlink()
+    packs, cur, cur_size = [], [], 0
+    for w in wavs:
+        if cur and cur_size + sizes[w] > LINK_MAX - 2_000_000:
+            packs.append(cur)
+            cur, cur_size = [], 0
+        cur.append(w)
+        cur_size += sizes[w]
+    packs.append(cur)
+    zips = []
+    for i, pack in enumerate(packs):
+        z = jd / (f"{base} — дорожки.zip" if len(packs) == 1 else f"{base} — дорожки ({i + 1} из {len(packs)}).zip")
+        with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            for w in pack:
+                zf.write(w, w.name)
+        zips.append(z)
+    note = (f"Дорожки: {len(wavs)} шт., WAV 24 бит, без мастеринга — вместе дают ровно это сведение."
+            + (f" Правки учтены: {fmt_gains(job['gains'])}." if job.get("gains") else ""))
+    if len(zips) == 1 and zips[0].stat().st_size <= BOTAPI_UPLOAD:
+        tg_upload("sendDocument", chat, "document", zips[0], note[:1000])
+        return
+    if not worker_base():
+        say(chat, "Архив дорожек больше 50 МБ, а ссылки на скачивание не настроены — напиши Claude.")
+        return
+    links = [(z, send_in_pieces(chat, z)) for z in zips]
+    text = (note + "\n\nАрхив большой, поэтому — по кнопке" + ("ам" if len(links) > 1 else "") + ". Ссылку можно "
+            "переслать артисту — скачается так же. Куски «часть … из …» выше нужны для ссылки, не удаляй их.")
+    if not say(chat, text, buttons=[[{"text": f"⬇️ {z.name} ({z.stat().st_size / 1e6:.0f} МБ)", "url": u}]
+                                    for z, u in links]):
+        say(chat, text + "\n\n" + "\n\n".join(u for _, u in links))
+
+
 async def do_job(tr, job, idx):
     chat = job["chat"]
     jd = WORK / f"job{idx}_{job['t']}"
@@ -797,6 +867,8 @@ async def do_job(tr, job, idx):
            "--out", str(out), "--preset", job["preset"]]
     for k, v in job.get("gains", {}).items():
         cmd += ["--gain", f"{k}={v}"]
+    if job.get("export"):
+        cmd.append("--export-tracks")
     r = subprocess.run(cmd, capture_output=True, text=True)
     log(f"beatmix exit code {r.returncode}")  # подробностей в лог не пишем: репозиторий публичный
     if r.returncode != 0:
@@ -810,6 +882,11 @@ async def do_job(tr, job, idx):
         except Exception:
             pass
         raise RuntimeError(f"сведение упало: {tail[:300]}")
+    if job.get("export"):
+        await send_tracks(chat, job, out, jd)
+        if not job.get("send_masters"):
+            shutil.rmtree(jd, ignore_errors=True)
+            return
     masters = sorted(out.glob("master *.wav"))
     rep = out / "report.md"
     summary = summary_from_report(rep, job["preset"])
@@ -905,7 +982,7 @@ async def run_all():
                 if it.get("manifest") and it["manifest"] not in keep_ids:
                     drop_parts(it)  # кусков, которые больше не нужны, в чате не держим
             if ok:
-                last[str(job["chat"])] = {k: v for k, v in job.items() if k != "t"}
+                last[str(job["chat"])] = {k: v for k, v in job.items() if k not in ("t", "export", "send_masters")}
             save_state(st)
     finally:
         await tr.stop()
